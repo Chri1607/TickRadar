@@ -1,0 +1,247 @@
+# Architecture
+
+Status: target design for the platform, plus the repository layout created in Milestone 01. Runtime components in the diagram are planned. They are not running.
+
+## Milestone 01 versus later milestones
+
+Milestone 01 creates one installable package, `marketwatch`, and documents how the later system will be split inside it. The checks that pass in this milestone are packaging, import, Ruff, and pytest.
+
+| Component | Package | Milestone 01 | Later responsibility |
+| --- | --- | --- | --- |
+| Ingestion | `marketwatch.ingestion` | Package boundary only | WebSocket, REST, reconnect, parsing |
+| Aggregation | `marketwatch.aggregation` | Package boundary only | 1-minute and 5-minute OHLCV, gap checks |
+| Database | `marketwatch.database` | Package boundary only | PostgreSQL schema, migrations, upserts |
+| Features | `marketwatch.features` | Package boundary only | Causal returns, volume, volatility, cross-asset |
+| Models | `marketwatch.models` | Package boundary only | Baseline rules, Isolation Forest, GMM |
+| Evaluation | `marketwatch.evaluation` | Package boundary only | Temporal splits, scorecards, MLflow records |
+| API | `marketwatch.api` | Package boundary only | FastAPI read models and health |
+| Dashboard | `marketwatch.dashboard` | Package boundary only | Streamlit pages and Plotly charts |
+| Jobs | `marketwatch.services` | Package boundary only | Backfill, replay, scoring processes |
+| Product contract | `docs/product-spec.md` | Written | Remains the scope reference |
+| This document | `docs/architecture.md` | Written | Updated when a boundary becomes real |
+| Toolchain | `pyproject.toml`, `uv.lock` | pytest and Ruff only | Runtime libraries added with the milestone that uses them |
+
+No WebSocket client, REST client, database driver, model, HTTP route, dashboard page, or container is implemented.
+
+## Why this is a modular monolith
+
+The blueprint asks for a modular monolith: strict separation of responsibilities, without early microservices. The concrete form of that decision in this repository is:
+
+- One Python project and one installable distribution, so a classmate can install a single lockfile.
+- One package per responsibility, so ingestion code cannot quietly grow inside a chart page.
+- Separate operating-system processes later, where the blueprint already requires them. The collector and the offline jobs will not run inside the API process. They will still be code in this same package, started by their own commands.
+- A single PostgreSQL database as the system of record, rather than a database per service.
+
+That is the right size for a two-market surveillance product built by one engineer. Network hops between "ingestion service" and "feature service" would add deployment and failure modes before there is a scaling measurement that justifies them. The process split that does matter is already required for correctness: a browser refresh must not start a collector, and a dashboard refresh must not refit a model.
+
+Import direction is a convention in Milestone 01 because the packages do not yet call each other. The intended direction is:
+
+```text
+ingestion -> aggregation -> database
+database -> features -> models -> evaluation
+database -> api -> dashboard
+services orchestrate database, features, and models
+```
+
+The dashboard does not import the database package. The API does not import the ingestion client. Models do not open sockets. When those packages gain code, this direction can be enforced with tests or an import linter. Adding that tool now would only lint empty modules.
+
+## Target data flow
+
+Two paths stay independent.
+
+**Ingestion path.** Exchange feed, then validation, then a limited raw store, then candle aggregation, then features, then scoring, then alerts. This path is driven by the collector and by offline jobs.
+
+**Serving path.** Browser, then Streamlit, then FastAPI, then queries over PostgreSQL and versioned model outputs, then charts, alerts, and downloads. This path only reads results the ingestion path has already stored.
+
+```mermaid
+flowchart TB
+  subgraph sources [Sources]
+    ws["Coinbase WebSocket<br/>ticker, heartbeat, matches"]
+    rest["Coinbase REST<br/>candles and trades"]
+  end
+
+  subgraph collector [Collector process]
+    parse["Parse and validate"]
+    recover["Mark gaps and recover"]
+    agg["Aggregate 1m and 5m OHLCV"]
+  end
+
+  db[("PostgreSQL")]
+
+  subgraph learning [Offline learning jobs]
+    feat["Causal features"]
+    models["Baseline, Isolation Forest, GMM"]
+    mlflow["MLflow"]
+  end
+
+  api["FastAPI"]
+  dash["Streamlit and Plotly"]
+  analyst["Analyst browser"]
+
+  ws --> parse
+  rest --> parse
+  rest --> recover
+  parse --> recover
+  parse --> agg
+  recover --> agg
+  agg --> db
+  db --> feat
+  feat --> models
+  models --> db
+  models --> mlflow
+  analyst --> dash
+  dash --> api
+  api --> db
+```
+
+The diagram is the target system. Milestone 01 implements none of the nodes.
+
+## Ingestion pipeline
+
+Planned sequence for each product:
+
+1. Subscribe to the public WebSocket feed, or request a bounded REST page when the task is historical.
+2. Record `received_at` in UTC as soon as the message arrives.
+3. Validate the payload before it influences a candle.
+4. Keep a limited raw sample for audit and recovery. Do not keep every tick forever.
+5. Fold accepted trades into the canonical 1-minute candle, then derive the 5-minute candle from completed 1-minute bars.
+6. Persist with an idempotent key so a retry does not duplicate the interval.
+7. Leave a quality flag when the interval is missing, out of order, or restored from REST.
+
+The collector owns steps 1–7 for the live session. It has its own configuration and a clean shutdown. An HTTP request cannot start it.
+
+## WebSocket and REST
+
+The channels have different jobs. They are not interchangeable.
+
+| Source | Channel or route | Responsibility | Limit to design for |
+| --- | --- | --- | --- |
+| WebSocket | `ticker` | Latest price context | Updates are not a fixed clock |
+| WebSocket | `heartbeat` | Freshness and sequence monitoring | Detects trouble; does not fill missing trades |
+| WebSocket | `matches` | Trade prints for OHLCV | Messages can be dropped |
+| REST | `/products/{product_id}/candles` | Bootstrap and historical backfill | At most 300 candles per request |
+| REST | trades | Targeted recovery of missing prints | Rate limits and explicit provenance |
+
+WebSocket is the live eye. REST is the archive and the repair tool. A candle built from REST is stored as backfill. A candle built from a live match stream is stored as live. Mixing those labels would make the operations page and the replay path dishonest.
+
+Endpoints named in the blueprint:
+
+- `wss://ws-feed.exchange.coinbase.com`
+- `https://api.exchange.coinbase.com/products/{product_id}/candles`
+
+Subscription messages are required on the WebSocket. Protocol version, symbol availability, and rate limits are verified again in the ingestion milestone before any client is trusted. Milestone 01 does not call these endpoints.
+
+## Validation and OHLCV aggregation
+
+Validation rejects or flags bad input before aggregation:
+
+- Timestamps are timezone-aware UTC.
+- Intervals are half-open, so a boundary trade belongs to exactly one candle.
+- `product_id` is an explicit part of every key. BTC-USD and ETH-USD never share a candle row.
+- Price and volume are finite numbers. Volume is greater than or equal to zero.
+- For a candle, the low is less than or equal to the open and the close, and the high is greater than or equal to the open and the close.
+- Duplicate identities upsert. They do not insert a second row.
+- Gaps and out-of-order sequences produce a quality record.
+
+Aggregation rules that later tests will lock:
+
+- The 1-minute open is the first accepted trade in the interval. The close is the last. The high and low are the extremes. Volume is the sum.
+- A 5-minute bar is derived from its five 1-minute bars when those bars exist.
+- An empty minute stays empty. It is not forward-filled.
+
+## PostgreSQL
+
+PostgreSQL is the planned system of record because the product needs durable candles, versioned features, experiment identity, and operational history that survive a process restart. A notebook file cannot provide idempotent upserts or a shared view for the API and the jobs.
+
+Proposed tables, not yet created:
+
+| Table | Identity and contents |
+| --- | --- |
+| `market_events_raw` | Source, product, trade id or sequence, `received_at`, bounded payload |
+| `candles_1m` | Product, interval start, OHLCV, origin, quality flags |
+| `features_5m` | Product, timestamp, feature-set version, feature document |
+| `model_runs` | Model id, dataset hash, git SHA, parameters, metrics |
+| `anomaly_scores` | Product, timestamp, model id, score, threshold, alert flag |
+| `regime_states` | Product, timestamp, model id, state, state metadata |
+| `collector_runs` | Start, stop, disconnects, last event, lost messages, errors |
+
+Migrations will be versioned, so a new database can be created without hand-written SQL. The driver, the migration tool, and the SQL itself are added with the database milestone. Milestone 01 has no database dependency on purpose: an unused driver would pretend that persistence exists.
+
+Retention follows the blueprint. Durable data is the 1-minute and 5-minute aggregates and the model outputs. Raw payloads are a bounded sample.
+
+## Feature engineering
+
+Features are computed in `marketwatch.features` from stored candles, not inside the chart code. Candidate families from the blueprint:
+
+| Family | Candidates |
+| --- | --- |
+| Price | 1-minute and 5-minute log return, absolute return, moving median, high-low range |
+| Volume | 1-minute volume, volume relative to a trailing median, buy/sell proxy only if the feed supports it |
+| Volatility | Rolling standard deviation, robust z-score, tail-event counts, jump proxy |
+| Cross-asset | BTC-USD and ETH-USD correlation with an explicit alignment rule |
+
+A feature row records its `feature_set_version`. A rolling window may use only rows whose available time is before the score time. That rule is what makes historical replay meaningful. Standardization statistics used by a model are fit on the training period and stored with the run, not refit on the chart the user happens to open.
+
+## Models and evaluation
+
+Modeling lives in `marketwatch.models`. Comparison lives in `marketwatch.evaluation`. Training is a job. Serving reads the scores that job wrote.
+
+| Task | Priority | Baseline | Candidate | Output |
+| --- | --- | --- | --- | --- |
+| Anomaly detection | First | Robust rolling z-score and return/volume rules | Isolation Forest | Score, training threshold, inspectable episode |
+| Market regimes | Second | Volatility buckets | Gaussian mixture on training-scaled features | Descriptive state and stability |
+| Volatility forecast | Stretch | Persistence or causal historical mean | Ridge or gradient boosting | Out-of-sample error, or a recorded decision to defer |
+
+MLflow is the planned experiment log: data snapshot, feature version, seed, split, parameters, metrics, artifacts, and git SHA. No model is called better without an out-of-sample comparison. The evaluation rules, including synthetic-only precision and recall, are specified in `docs/product-spec.md`.
+
+Milestone 01 does not add scikit-learn or MLflow. Those dependencies arrive with the first code that imports them, so the lockfile stays tied to real use.
+
+## FastAPI
+
+The API is the only read interface for the dashboard. Planned version-1 routes:
+
+- `GET /health`
+- `GET /ready`
+- `GET /markets`
+- `GET /candles`
+- `GET /features`
+- `GET /alerts`
+- `GET /regimes`
+- `GET /models/benchmark`
+- `GET /ops/freshness`
+
+Response models will carry units, UTC timestamps, provenance, and a discriminator for live, backfill, or synthetic data. `/health` can answer when the process is up. `/ready` fails when the database is not usable, so operators can tell a crashed process from an unready dependency. Those status codes are part of the later API milestone, not of this one.
+
+The API process does not open the WebSocket and does not fit models.
+
+## Dashboard communication
+
+The browser talks to Streamlit. Streamlit talks to FastAPI. FastAPI reads PostgreSQL and stored model outputs.
+
+```text
+browser -> Streamlit -> FastAPI -> PostgreSQL
+```
+
+The browser never receives a database connection string. The dashboard never imports the database session that the jobs use. Pages planned in the blueprint are Market overview, Live chart, Anomaly radar, Regime monitor, Model lab, and Operations. They are listed in the product spec as the six questions version 1 must answer.
+
+Charts render stored series. They do not synthesize missing bars to keep a line continuous.
+
+## Docker and AWS
+
+Local deployment, when that milestone arrives, is Docker Compose with separate containers for PostgreSQL, the API, the dashboard, and an optional collector. Each container gets a health check. Tests in CI use fixtures and a PostgreSQL service. They do not call the public exchange on every push.
+
+The cloud shape in the blueprint is a small lab, not a production trading platform:
+
+- One EC2 instance and an EBS volume for a limited demo dataset.
+- SSH with a key, and an inbound rule restricted to the operator's IP.
+- The dashboard reached through an SSH tunnel. PostgreSQL is not published on the internet.
+- S3 for snapshots and ECR for images are optional.
+- RDS and Fargate are possible later. They are not prerequisites.
+- A `t3.micro` with about 1 GiB of RAM is too small to run a continuous live feed, PostgreSQL, the dashboard, and MLflow together. The cloud demo uses replay or a snapshot and keeps training off.
+- Secrets stay in the environment or in the instance's secret store, never in git.
+- A Docker volume on that instance is not an off-machine backup. Backup and restore are a later hardening milestone.
+- The blueprint's lab budget alarm is an additional 20 USD ceiling. Milestone 01 creates no AWS resources and incurs no cloud cost.
+
+## What is deliberately absent
+
+Milestone 01 has no application framework: no base classes, no dependency-injection container, no empty repository interfaces, and no fake market data. The package docstrings state each boundary so the next milestone has a place to land. The first behavior worth testing will be real parsing, aggregation, or validation, and those tests will live next to that behavior.
