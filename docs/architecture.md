@@ -1,15 +1,15 @@
 # Architecture
 
-Status: target design for the platform, plus the repository layout created in Milestone 01. Runtime components in the diagram are planned. They are not running.
+Status: target design for the platform. Milestone 02 implements historical Coinbase REST candles and local JSON snapshots. The other runtime components in the diagram are still planned.
 
-## Milestone 01 versus later milestones
+## Implemented now and later
 
-Milestone 01 creates one installable package, `marketwatch`, and documents how the later system will be split inside it. The checks that pass in this milestone are packaging, import, Ruff, and pytest.
+The package layout comes from Milestone 01. Milestone 02 fills the historical REST path inside `marketwatch.ingestion`. Packaging, import, Ruff, and pytest still gate every change.
 
-| Component | Package | Milestone 01 | Later responsibility |
+| Component | Package | Implemented now | Later responsibility |
 | --- | --- | --- | --- |
-| Ingestion | `marketwatch.ingestion` | Package boundary only | WebSocket, REST, reconnect, parsing |
-| Aggregation | `marketwatch.aggregation` | Package boundary only | 1-minute and 5-minute OHLCV, gap checks |
+| Ingestion | `marketwatch.ingestion` | Historical REST candles, validation, pagination, JSON snapshots | WebSocket, reconnect, trade parsing |
+| Aggregation | `marketwatch.aggregation` | Package boundary only | Build candles from trades. Not used by the REST downloader. |
 | Database | `marketwatch.database` | Package boundary only | PostgreSQL schema, migrations, upserts |
 | Features | `marketwatch.features` | Package boundary only | Causal returns, volume, volatility, cross-asset |
 | Models | `marketwatch.models` | Package boundary only | Baseline rules, Isolation Forest, GMM |
@@ -19,9 +19,27 @@ Milestone 01 creates one installable package, `marketwatch`, and documents how t
 | Jobs | `marketwatch.services` | Package boundary only | Backfill, replay, scoring processes |
 | Product contract | `docs/product-spec.md` | Written | Remains the scope reference |
 | This document | `docs/architecture.md` | Written | Updated when a boundary becomes real |
-| Toolchain | `pyproject.toml`, `uv.lock` | pytest and Ruff only | Runtime libraries added with the milestone that uses them |
+| Toolchain | `pyproject.toml`, `uv.lock` | pytest, Ruff, and `httpx` | Further libraries added when code imports them |
 
-No WebSocket client, REST client, database driver, model, HTTP route, dashboard page, or container is implemented.
+The WebSocket client, database driver, model code, HTTP API, dashboard, and containers are not implemented.
+
+## Implemented historical REST path
+
+Milestone 02 downloads exchange candles. It does not aggregate trades, and it does not write PostgreSQL.
+
+```text
+CLI or fetch_historical_candles
+  -> CoinbaseRestClient GET /products/{product_id}/candles
+  -> parse [timestamp, low, high, open, close, volume]
+  -> keep rows inside [start, end), drop the rest
+  -> deduplicate by product, granularity, and bucket start
+  -> list missing bucket starts without filling them
+  -> data/raw/coinbase/*.json with provenance backfill
+```
+
+`CoinbaseRestClient` is an `httpx.Client` with a 5-second connect timeout and a 15-second read timeout. `start` and `end` are sent together as Unix seconds. Pages cover at most 299 buckets because the exchange rejects a selection above 300 candles and may include one candle before `start`. The default request cap is 8 and the hard cap is 24. Transient failures retry at most 3 times. Invalid payloads do not retry.
+
+One-minute and five-minute series are selected with `granularity=60` and `granularity=300`. They are the exchange's own buckets. `marketwatch.aggregation` remains empty until trades are folded into candles locally. A REST snapshot must stay labeled `backfill`, including when a later milestone copies it into PostgreSQL.
 
 ## Why this is a modular monolith
 
@@ -94,7 +112,7 @@ flowchart TB
   api --> db
 ```
 
-The diagram is the target system. Milestone 01 implements none of the nodes.
+The diagram is the target system. Milestone 02 implements only the REST candle request, the validation step in front of it, and a local JSON file in place of PostgreSQL. WebSocket collection, trade aggregation, features, models, FastAPI, and Streamlit are unchanged.
 
 ## Ingestion pipeline
 
@@ -129,7 +147,7 @@ Endpoints named in the blueprint:
 - `wss://ws-feed.exchange.coinbase.com`
 - `https://api.exchange.coinbase.com/products/{product_id}/candles`
 
-Subscription messages are required on the WebSocket. Protocol version, symbol availability, and rate limits are verified again in the ingestion milestone before any client is trusted. Milestone 01 does not call these endpoints.
+Subscription messages are required on the WebSocket. Milestone 02 calls only the public candles route. It does not open the WebSocket and does not call the trades route. Historical requests are manual, paged, and capped so the public endpoint is not polled in a loop.
 
 ## Validation and OHLCV aggregation
 
@@ -244,4 +262,4 @@ The cloud shape in the blueprint is a small lab, not a production trading platfo
 
 ## What is deliberately absent
 
-Milestone 01 has no application framework: no base classes, no dependency-injection container, no empty repository interfaces, and no fake market data. The package docstrings state each boundary so the next milestone has a place to land. The first behavior worth testing will be real parsing, aggregation, or validation, and those tests will live next to that behavior.
+Milestone 02 adds the historical downloader and its tests. It does not add a base-class framework, a database, or a background scheduler. The other package docstrings still mark boundaries that have no runtime code.

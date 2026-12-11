@@ -1,10 +1,10 @@
 # Product specification
 
-Status: Milestone 01 product contract. This document defines the platform. It does not mean the behavior below is implemented.
+Status: product contract for the full platform. Milestone 02 implements historical REST candle backfill only. The live collector, database, models, API, and dashboard described below are not implemented yet.
 
 Source: `Market_Surveillance_ML_Master_Blueprint_2026 (1).pdf` (9 December 2026, v2.0). Where this repository's 18-milestone plan and the blueprint's original 30 milestones differ, the 18-milestone plan decides what is built now. The blueprint remains the source for the product, the data, and the engineering constraints.
 
-The blueprint's original Milestone 01 asked only for this specification. The reorganized Milestone 01 also creates the Python repository around it. Data-source experiments, collectors, storage, models, the API, and the dashboard remain later work.
+The blueprint's original Milestone 01 asked only for this specification. The reorganized Milestone 01 created the Python repository. Milestone 02 downloads Coinbase historical candles. WebSocket collection, PostgreSQL, models, the API, and the dashboard remain later work.
 
 ## 1. Problem
 

@@ -36,7 +36,7 @@ SOL-USD is a possible later addition after the feed is shown to be stable. Volat
 | Language | Python 3.12, with 3.13 allowed | Same interpreter window |
 | Packaging | `uv`, `pyproject.toml`, `uv.lock` | Runtime libraries added when code imports them |
 | Quality | pytest, Ruff | Broader unit, integration, and failure tests |
-| Market data | Not installed | `httpx`, `websockets`, Pydantic |
+| Market data | `httpx` for historical REST candles | `websockets` and Pydantic are still later |
 | Series and models | Not installed | pandas, NumPy, SciPy, scikit-learn, MLflow |
 | API and database | Not installed | FastAPI, Uvicorn, psycopg, Alembic, PostgreSQL 17 |
 | Dashboard | Not installed | Streamlit, Plotly |
@@ -50,8 +50,8 @@ The codebase is a modular monolith. One package, `marketwatch`, owns the future 
 
 ```text
 src/marketwatch/
-  ingestion/      WebSocket, REST, reconnect
-  aggregation/    1-minute and 5-minute candles
+  ingestion/      Historical REST candles. WebSocket is still later.
+  aggregation/    Reserved. Exchange candles are not rebuilt here yet.
   database/       schema and persistence
   features/       causal feature transforms
   models/         baseline, Isolation Forest, GMM
@@ -74,22 +74,23 @@ flowchart LR
   api --> db
 ```
 
-That diagram is the target. None of those runtime pieces exist yet. The full version, including the quality rules and the AWS constraints, is in [docs/architecture.md](docs/architecture.md).
+That diagram is the target system. The slice that runs today is narrower: a manual REST download of exchange candles, validated in process, then written to a local JSON snapshot. PostgreSQL, the WebSocket collector, feature jobs, FastAPI, and Streamlit are not running. Details are in [docs/architecture.md](docs/architecture.md).
 
 ## Current implementation status
 
-Milestone 01 — project foundation — is the work in this repository today.
+Milestone 02 — historical Coinbase candles — is the latest implemented slice.
 
 Implemented:
 
-- The `marketwatch` package layout.
-- Reproducible project metadata, a lockfile, pytest, and Ruff.
+- The `marketwatch` package layout, lockfile, pytest, and Ruff.
 - The product specification and the architecture description.
+- A public REST client for `GET /products/{product_id}/candles`.
+- Validation, pagination, deduplication, and local backfill snapshots for BTC-USD and ETH-USD at 60-second and 300-second granularity.
 
 Not implemented, and not claimed as working:
 
-- Live streaming and REST ingestion.
-- PostgreSQL, migrations, and data-quality jobs.
+- WebSocket streaming, reconnect, and trade-to-candle aggregation.
+- PostgreSQL, migrations, and continuous ingestion jobs.
 - Feature engineering, statistical models, Isolation Forest, Gaussian mixtures, and MLflow.
 - FastAPI endpoints and the Streamlit dashboard.
 - Docker, GitHub Actions, and AWS deployment.
@@ -106,7 +107,7 @@ The blueprint originally splits delivery into 30 small milestones. This reposito
 
 ## Local setup
 
-Commands below are for Windows PowerShell. They do not require an API key. Milestone 01 does not read `.env`.
+Commands below are for Windows PowerShell. They do not require an API key. The historical downloader does not read `.env`.
 
 Install `uv` if it is not already available, then open a new PowerShell window so `uv` is on `PATH`. The installer places it in `%USERPROFILE%\.local\bin`. For the current window only:
 
@@ -122,9 +123,11 @@ uv sync
 uv run python -c "import marketwatch; print(marketwatch.__version__)"
 ```
 
-`uv sync` creates `.venv`, installs the locked development tools, and installs this project in editable mode. The import prints `0.0.1`.
+`uv sync` creates `.venv`, installs the locked dependencies, including `httpx`, and installs this project in editable mode. The import prints `0.0.1`.
 
-Optional copy of the environment template, still unused by Milestone 01:
+`httpx` was added with `uv add httpx`. That command updates both `pyproject.toml` and `uv.lock`. A fresh clone only needs `uv sync`.
+
+Optional copy of the environment template. The historical downloader does not read `.env` and does not need an API key:
 
 ```powershell
 Copy-Item .env.example .env
@@ -132,20 +135,56 @@ Copy-Item .env.example .env
 
 Do not commit `.env`.
 
+## Historical candles
+
+The downloader calls the public Coinbase Exchange REST API:
+
+`GET https://api.exchange.coinbase.com/products/{product_id}/candles`
+
+No API key is sent. Each returned row is `[timestamp, low, high, open, close, volume]`. The client turns that into a `Candle` whose provenance is always `backfill`. These are exchange-built candles. The `aggregation` package does not rebuild them from trades.
+
+The requested interval is half-open: `[start, end)`. Both ends are required, timezone-aware, and whole UTC seconds. A candle is kept only when its bucket start is inside that interval. Coinbase can also return one candle before `start`; that row is counted as dropped and is not saved. Minutes with no trades are omitted by the exchange. The snapshot lists those bucket starts in `missing_timestamps` and does not invent prices for them.
+
+Pagination stays inside the official 300-candle cap. Each request covers at most 299 buckets, leaving room for the extra preceding candle. A six-hour, one-minute range is 360 buckets, so it takes two requests. The default cap is 8 requests, and the hard cap is 24. One-minute data at the hard cap is about five days, not an open-ended archive. Pages are 0.25 seconds apart. Connection failures, timeouts, HTTP 429, and HTTP 5xx are retried at most 3 times with exponential backoff and jitter. A numeric `Retry-After` header sets the delay, capped at 30 seconds. HTTP 4xx responses other than 408 and 429, invalid JSON, and malformed candles are not retried.
+
+Successful downloads are written under `data/raw/coinbase/`, which is gitignored. A directory output produces a name such as `BTC-USD_60s_20261209T140000Z_20261209T160000Z.json`. Pass a path ending in `.json` to choose the file name. The document records the source, product, requested interval, granularity, retrieval time, candle count, missing buckets, and `provenance: backfill`.
+
+Short examples, each small enough for one request:
+
+```powershell
+uv run marketwatch-history --product BTC-USD --start 2026-12-09T14:00:00Z --end 2026-12-09T16:00:00Z --granularity 60
+uv run marketwatch-history --product ETH-USD --start 2026-12-09T14:00:00Z --end 2026-12-09T20:00:00Z --granularity 300
+```
+
+Use an end time that is already in the past. The same command through the module is `uv run python -m marketwatch.ingestion`.
+
+The summary prints the product, candle count, first and last timestamps, granularity, missing-interval count, output path, and `Provenance: backfill`.
+
+Known limits of this historical feed:
+
+- It is not a live stream. Closing the program stops collection, and nothing is recorded while it is stopped.
+- Empty trade minutes never appear as candles. A gap in the file is a missing bucket, not a zero-volume bar we created.
+- The in-progress minute can be incomplete. End the request on a completed minute.
+- Coinbase asks callers not to poll historical rates frequently. This command is a manual backfill, not a scheduler.
+- Supported granularities in this milestone are 60 and 300 seconds, even though the exchange also offers larger buckets.
+- Supported products are BTC-USD and ETH-USD.
+- Snapshots are local JSON for later database loading. They are not in PostgreSQL yet.
+
 ## Linting and tests
 
 ```powershell
 uv run ruff check .
+uv run ruff format --check .
 uv run pytest
 ```
 
-`ruff check` lints `src` and `tests`. `pytest` checks that the installed distribution version matches `pyproject.toml` and that each planned subpackage imports as a package.
+`pytest` uses `httpx.MockTransport` and does not call Coinbase. A live check is a separate manual command, as in the examples above.
 
 ## Scope limitations
 
 - The product watches public BTC-USD and ETH-USD data. It is not a general market terminal.
-- Live data will exist only while a collector is running. That collector is not part of this milestone.
-- REST history, when it is built, must be labeled as backfill.
+- Live data will exist only while a collector is running. That collector is not part of Milestone 02.
+- REST history is labeled `backfill`.
 - Anomaly scores will not be evidence of fraud or of a future crash.
 - There is no trading execution, brokerage login, agent, or retrieval workflow in this project.
-- Milestone 01 does not deploy anything and does not spend cloud budget.
+- Nothing in this repository deploys to AWS or spends cloud budget.
