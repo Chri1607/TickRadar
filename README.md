@@ -50,7 +50,7 @@ The codebase is a modular monolith. One package, `marketwatch`, owns the future 
 
 ```text
 src/marketwatch/
-  ingestion/      Historical REST candles. WebSocket is still later.
+  ingestion/      Historical REST candles and the live WebSocket trade feed
   aggregation/    Reserved. Exchange candles are not rebuilt here yet.
   database/       PostgreSQL models, repositories, Alembic migrations
   features/       causal feature transforms
@@ -74,11 +74,11 @@ flowchart LR
   api --> db
 ```
 
-That diagram is the target system. The running slice is a manual REST download, validation, an optional PostgreSQL write, and the local JSON snapshot. The WebSocket collector, feature jobs, FastAPI, and Streamlit are not running. Details are in [docs/architecture.md](docs/architecture.md).
+That diagram is the target system. The running slice is a manual REST download, an optional PostgreSQL write, a local JSON snapshot, and a live WebSocket trade stream. The live stream is not stored and is not aggregated into candles. Feature jobs, FastAPI, and Streamlit are not running. Details are in [docs/architecture.md](docs/architecture.md).
 
 ## Current implementation status
 
-Milestone 02 — historical Coinbase candles — is the latest implemented slice.
+Milestone 04 — live Coinbase trades — is the latest implemented slice.
 
 Implemented:
 
@@ -87,10 +87,11 @@ Implemented:
 - A public REST client for `GET /products/{product_id}/candles`.
 - Validation, pagination, deduplication, and local backfill snapshots for BTC-USD and ETH-USD at 60-second and 300-second granularity.
 - PostgreSQL storage for markets, historical candles, and ingestion jobs, including Alembic migrations.
+- A public WebSocket collector for individual BTC-USD and ETH-USD trades, with bounded reconnects.
 
 Not implemented, and not claimed as working:
 
-- WebSocket streaming, reconnect, and trade-to-candle aggregation.
+- Trade-to-candle aggregation, raw-trade persistence, and gap repair from REST.
 - Continuous ingestion jobs, features, scores, and regimes.
 - Feature engineering, statistical models, Isolation Forest, Gaussian mixtures, and MLflow.
 - FastAPI endpoints and the Streamlit dashboard.
@@ -124,7 +125,7 @@ uv sync
 uv run python -c "import marketwatch; print(marketwatch.__version__)"
 ```
 
-`uv sync` creates `.venv`, installs the locked dependencies, including `httpx`, and installs this project in editable mode. The import prints `0.0.1`.
+`uv sync` creates `.venv`, installs the locked dependencies, including `httpx` and `websockets`, and installs this project in editable mode. The import prints `0.0.1`.
 
 `httpx` was added with `uv add httpx`. That command updates both `pyproject.toml` and `uv.lock`. A fresh clone only needs `uv sync`.
 
@@ -160,6 +161,16 @@ uv run marketwatch-history --product ETH-USD --start 2026-12-09T14:00:00Z --end 
 Use an end time that is already in the past. The same command through the module is `uv run python -m marketwatch.ingestion`.
 
 The summary prints the product, candle count, first and last timestamps, granularity, missing-interval count, output path, and `Provenance: backfill`.
+
+Known limits of this historical feed:
+
+- It is not a live stream. Closing the program stops collection, and nothing is recorded while it is stopped.
+- Empty trade minutes never appear as candles. A gap in the file is a missing bucket, not a zero-volume bar we created.
+- The in-progress minute can be incomplete. End the request on a completed minute.
+- Coinbase asks callers not to poll historical rates frequently. This command is a manual backfill, not a scheduler.
+- Supported granularities in this milestone are 60 and 300 seconds, even though the exchange also offers larger buckets.
+- Supported products are BTC-USD and ETH-USD.
+- JSON snapshots stay on disk under `data/raw/coinbase/`. `--persist database` is what writes PostgreSQL.
 
 `--persist` chooses where the validated candles go:
 
@@ -208,15 +219,42 @@ The schema is `markets`, `candles`, and `ingestion_jobs`. Candle identity is uni
 
 `uv run pytest` includes those database tests. They need the Compose database on `localhost:5432` and create `marketwatch_test` and `marketwatch_migration` themselves. They do not call Coinbase.
 
-Known limits of this historical feed:
+## Live trades
 
-- It is not a live stream. Closing the program stops collection, and nothing is recorded while it is stopped.
-- Empty trade minutes never appear as candles. A gap in the file is a missing bucket, not a zero-volume bar we created.
-- The in-progress minute can be incomplete. End the request on a completed minute.
-- Coinbase asks callers not to poll historical rates frequently. This command is a manual backfill, not a scheduler.
-- Supported granularities in this milestone are 60 and 300 seconds, even though the exchange also offers larger buckets.
-- Supported products are BTC-USD and ETH-USD.
-- Snapshots are local JSON for later database loading. They are not in PostgreSQL yet.
+`marketwatch-live` opens the public Coinbase Exchange WebSocket. It does not send an API key. The URL is `wss://ws-feed.exchange.coinbase.com`. The subscribe message asks for the `matches` and `heartbeat` channels. `matches` carries trade prints. `heartbeat` arrives about once a second and shows that the socket is still alive. Heartbeats are not trades, and they do not replace a missed print. The ticker channel is not subscribed: it is a price quote, not a trade.
+
+REST and WebSocket answer different questions. REST returns a bounded page of exchange-built candles when you ask for it. WebSocket keeps a connection open and pushes each new trade. A candle is one OHLCV bucket. A live `Trade` is one print, with its own trade id, maker side, exchange time, and local receive time.
+
+`side` is the maker order side, as Coinbase defines it. `sell` means the resting order was a sell, so the incoming taker bought. `buy` means the resting order was a buy, so the taker sold. The collector does not flip that value.
+
+The first trade frame after subscribe can be `last_match`. That is the latest trade Coinbase already knew about. It is still validated as a trade, and it can be older than the connection.
+
+Asyncio fits this loop because one task is waiting: the next frame, the liveness deadline, or a request to stop. The collector does not start a thread per product.
+
+Connection lifecycle:
+
+1. Connect. The opening handshake uses the 5-second connect timeout, or the time left in `--duration` when that is shorter.
+2. Send one subscribe frame for the selected products, under the same remaining budget.
+3. Read JSON frames until a trade is valid, a frame is ignored or rejected, or the socket fails.
+4. If the socket closes, the open times out, or no frame arrives for 30 seconds, wait with exponential backoff and jitter, then connect and subscribe again. The wait is also cut short when the duration deadline is reached.
+5. Stop when the event count or duration is reached, when Ctrl+C arrives, when Coinbase sends an `error` frame, or when the reconnect bound is exhausted.
+
+A normal duration stop is not a connection failure. After the deadline, closing the socket can still take up to 5 seconds while the close frame is acknowledged. That close wait is not part of `--duration`.
+
+The default bound is 5 reconnects after the original session. The wait starts at 0.5 seconds, doubles, and stops growing at 8 seconds. A quarter of the wait is random jitter. An exchange `error` frame is not retried. A bad WebSocket address is not retried. A handshake rejection is retried until the reconnect bound. One malformed trade is counted and skipped. The next frame is still read. `NaN` and infinite durations, timeouts, and backoff values are rejected before the socket opens.
+
+The subscription is confirmed only when Coinbase lists both `matches` and `heartbeat` for every product this collector requested. An empty confirmation is rejected. A trade can arrive before that confirmation. After a reconnect the confirmation is cleared until the new session confirms it. A trade for a product this process did not request is rejected, even when MarketWatch supports that product.
+
+Events can be missing for the whole time the socket is down. The collector does not download those trades from REST, and it does not promise that every print is delivered once. Match messages share Coinbase's product sequence with order-book messages, so a jump in `sequence` is not treated as a lost trade. `trade_id_gaps` counts how many times the next trade id jumped forward by more than one. It is the number of gap occurrences, not the number of missing ids. The per-product high-water mark never moves backward: an older or duplicate id is counted as out of order and does not lower the mark. Nothing is fetched to fill the hole.
+
+Validated trades are not inserted into `candles` and are not written to a new table. Raw-trade storage belongs with the later pipeline milestones. PostgreSQL is unchanged by this command.
+
+```powershell
+uv run marketwatch-live --product BTC-USD --product ETH-USD --duration 20
+uv run marketwatch-live --product BTC-USD --max-events 5
+```
+
+The same entry point is `uv run python -m marketwatch.ingestion.live`. Omit both limits to run until Ctrl+C. The summary prints the products, whether the subscription was confirmed, trade count, ignored frames, rejected frames, reconnects, trade-id gaps, and shutdown status. Up to three example trades are printed. Normal execution does not log every trade.
 
 ## Linting and tests
 
@@ -226,12 +264,12 @@ uv run ruff format --check .
 uv run pytest
 ```
 
-`pytest` uses `httpx.MockTransport` and does not call Coinbase. A live check is a separate manual command, as in the examples above.
+`pytest` uses `httpx.MockTransport` for REST and in-process fake sockets for the live feed. It does not call Coinbase. A live check is a separate manual command, as in the examples above.
 
 ## Scope limitations
 
 - The product watches public BTC-USD and ETH-USD data. It is not a general market terminal.
-- Live data will exist only while a collector is running. That collector is not part of Milestone 02.
+- Live trades exist only while `marketwatch-live` is connected. A disconnect can drop prints, and those prints are not backfilled in this milestone.
 - REST history is labeled `backfill`.
 - Anomaly scores will not be evidence of fraud or of a future crash.
 - There is no trading execution, brokerage login, agent, or retrieval workflow in this project.

@@ -2,8 +2,8 @@
 
 The package is a modular monolith: one installable codebase, with each
 subpackage owning a single pipeline responsibility. Historical Coinbase
-candles are available from ``marketwatch.ingestion``. WebSocket collection,
-database storage, models, and the HTTP API are not implemented yet.
+candles and the live trade feed are available from ``marketwatch.ingestion``.
+Models and the HTTP API are not implemented yet.
 """
 
 from importlib.metadata import version

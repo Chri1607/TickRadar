@@ -1,8 +1,8 @@
-"""Errors raised by historical candle ingestion."""
+"""Errors raised by historical candle ingestion and the live trade feed."""
 
 
 class IngestionError(Exception):
-    """Base error for historical market-data ingestion."""
+    """Base error for market-data ingestion."""
 
 
 class CandleValidationError(IngestionError):
@@ -31,3 +31,31 @@ class CoinbaseStatusError(CoinbaseError):
 
 class CoinbasePayloadError(CoinbaseError):
     """The response body was not a JSON array of candle rows."""
+
+
+class TradeValidationError(IngestionError):
+    """One live WebSocket message could not be accepted."""
+
+
+class FeedError(IngestionError):
+    """Base error for the live Coinbase trade feed."""
+
+
+class FeedConfigError(FeedError):
+    """The collector was configured with values that cannot run."""
+
+
+class FeedDisconnected(FeedError):
+    """The WebSocket closed. The feed may reconnect within its bound."""
+
+
+class FeedLivenessError(FeedError):
+    """No message arrived before the liveness timeout."""
+
+
+class FeedProtocolError(FeedError):
+    """Coinbase rejected the session. The feed does not reconnect."""
+
+
+class FeedConnectionError(FeedError):
+    """The feed stopped because the reconnect bound was exhausted."""

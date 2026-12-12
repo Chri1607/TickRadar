@@ -1,6 +1,6 @@
 # Architecture
 
-Status: target design for the platform. Milestone 02 implements historical Coinbase REST candles and local JSON snapshots. The other runtime components in the diagram are still planned.
+Status: target design for the platform. Milestones 02 and 03 implement historical Coinbase REST candles, JSON snapshots, and PostgreSQL. Milestone 04 adds the live trade WebSocket. Aggregation, models, the API, and the dashboard are still planned.
 
 ## Implemented now and later
 
@@ -8,7 +8,7 @@ The package layout comes from Milestone 01. Milestone 02 fills the historical RE
 
 | Component | Package | Implemented now | Later responsibility |
 | --- | --- | --- | --- |
-| Ingestion | `marketwatch.ingestion` | Historical REST candles, validation, pagination, JSON snapshots | WebSocket, reconnect, trade parsing |
+| Ingestion | `marketwatch.ingestion` | Historical REST candles and a live matches/heartbeat WebSocket | Trade-to-candle aggregation and REST gap repair |
 | Aggregation | `marketwatch.aggregation` | Package boundary only | Build candles from trades. Not used by the REST downloader. |
 | Database | `marketwatch.database` | Markets, historical candles, ingestion jobs, Alembic | Raw trades, features, scores, regimes |
 | Features | `marketwatch.features` | Package boundary only | Causal returns, volume, volatility, cross-asset |
@@ -21,7 +21,7 @@ The package layout comes from Milestone 01. Milestone 02 fills the historical RE
 | This document | `docs/architecture.md` | Written | Updated when a boundary becomes real |
 | Toolchain | `pyproject.toml`, `uv.lock` | pytest, Ruff, and `httpx` | Further libraries added when code imports them |
 
-The WebSocket client, model code, HTTP API, and dashboard are not implemented. PostgreSQL is limited to the historical candle path below.
+Model code, the HTTP API, and the dashboard are not implemented. PostgreSQL stores historical candles only. Live trades stay in memory for the life of the collector process.
 
 ## Implemented historical REST path
 
@@ -40,6 +40,33 @@ CLI or fetch_historical_candles
 `CoinbaseRestClient` is an `httpx.Client` with a 5-second connect timeout and a 15-second read timeout. `start` and `end` are sent together as Unix seconds. Pages cover at most 299 buckets because the exchange rejects a selection above 300 candles and may include one candle before `start`. The default request cap is 8 and the hard cap is 24. Transient failures retry at most 3 times. Invalid payloads do not retry.
 
 One-minute and five-minute series are selected with `granularity=60` and `granularity=300`. They are the exchange's own buckets. `marketwatch.aggregation` remains empty until trades are folded into candles locally.
+
+## Implemented live trade path
+
+`marketwatch-live` is a separate process from the REST downloader. It uses asyncio because the work is waiting for the next WebSocket frame. The `websockets` library owns the socket. Parsing lives in `trades.py` and does not know how the frame arrived.
+
+```text
+marketwatch-live
+  -> CoinbaseTradeFeed connects to wss://ws-feed.exchange.coinbase.com
+  -> subscribe matches + heartbeat for BTC-USD and/or ETH-USD
+  -> parse_feed_message
+       match / last_match for a requested product -> Trade
+       confirmed subscriptions / heartbeat / unknown type -> ignored
+       incomplete subscription, malformed trade, or unrequested product -> rejected
+       error -> stop, no reconnect
+  -> on close, handshake failure, or 30s of silence: backoff, reconnect, subscribe again
+  -> stop at --max-events, --duration, Ctrl+C, or the reconnect bound
+```
+
+A `Trade` is one print. It is not written into `candles`. `provenance` is `live`. REST candles stay `backfill`. The feed can miss prints while it is disconnected, and it does not call the REST trades route to fill them. That repair is later pipeline work.
+
+The duration deadline bounds the handshake, the subscribe send, each read, and the reconnect wait. Reaching it finishes the collection. A connect or liveness timeout that still has duration left is retried. Closing the socket afterwards can take up to 5 seconds and is not included in the duration. Both the outer trade iterator and the session iterator are closed with `contextlib.aclosing` before `collect_trades` returns, including when the caller breaks, cancels, or the session raises.
+
+The library's own automatic reconnect iterator is not used. Reconnect policy stays in `CoinbaseTradeFeed`, so the bound, the backoff, and cancellation are visible in this repository.
+
+`sequence` on a match is not a contiguous trade counter. Coinbase increments it for order-book messages that this subscription does not receive. `trade_id_gaps` counts gap occurrences against a per-product high-water mark. The mark never decreases, and the counter is not the number of missing ids. The collector does not fetch the missing prints.
+
+A `subscriptions` frame confirms the session only when it names `matches` and `heartbeat` for every requested product. Confirmation is cleared at the start of each connection. A trade is still accepted if it arrives before that frame. Products this collector did not request are rejected.
 
 ## PostgreSQL persistence
 
@@ -176,7 +203,7 @@ Endpoints named in the blueprint:
 - `wss://ws-feed.exchange.coinbase.com`
 - `https://api.exchange.coinbase.com/products/{product_id}/candles`
 
-Subscription messages are required on the WebSocket. Milestone 02 calls only the public candles route. It does not open the WebSocket and does not call the trades route. Historical requests are manual, paged, and capped so the public endpoint is not polled in a loop.
+Subscription messages are required on the WebSocket. Milestone 04 sends that subscribe frame for `matches` and `heartbeat`. It does not call the REST trades route. Historical requests stay manual, paged, and capped so the public candle endpoint is not polled in a loop.
 
 ## Validation and OHLCV aggregation
 

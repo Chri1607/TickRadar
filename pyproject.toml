@@ -15,10 +15,12 @@ dependencies = [
     "httpx>=0.29.0",
     "psycopg[binary]>=3.3.10",
     "sqlalchemy>=2.1.10",
+    "websockets>=17.4",
 ]
 
 [project.scripts]
 marketwatch-history = "marketwatch.ingestion.cli:main"
+marketwatch-live = "marketwatch.ingestion.live:main"
 
 [dependency-groups]
 dev = [
