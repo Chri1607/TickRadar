@@ -38,7 +38,7 @@ SOL-USD is a possible later addition after the feed is shown to be stable. Volat
 | Quality | pytest, Ruff | Broader unit, integration, and failure tests |
 | Market data | `httpx` for historical REST candles | `websockets` and Pydantic are still later |
 | Series and models | Not installed | pandas, NumPy, SciPy, scikit-learn, MLflow |
-| API and database | Not installed | FastAPI, Uvicorn, psycopg, Alembic, PostgreSQL 17 |
+| API and database | SQLAlchemy, psycopg, Alembic, PostgreSQL 17 | FastAPI and Uvicorn are still later |
 | Dashboard | Not installed | Streamlit, Plotly |
 | Delivery | Not installed | Docker Compose, GitHub Actions, EC2 and EBS |
 
@@ -52,7 +52,7 @@ The codebase is a modular monolith. One package, `marketwatch`, owns the future 
 src/marketwatch/
   ingestion/      Historical REST candles. WebSocket is still later.
   aggregation/    Reserved. Exchange candles are not rebuilt here yet.
-  database/       schema and persistence
+  database/       PostgreSQL models, repositories, Alembic migrations
   features/       causal feature transforms
   models/         baseline, Isolation Forest, GMM
   evaluation/     temporal splits and scorecards
@@ -74,7 +74,7 @@ flowchart LR
   api --> db
 ```
 
-That diagram is the target system. The slice that runs today is narrower: a manual REST download of exchange candles, validated in process, then written to a local JSON snapshot. PostgreSQL, the WebSocket collector, feature jobs, FastAPI, and Streamlit are not running. Details are in [docs/architecture.md](docs/architecture.md).
+That diagram is the target system. The running slice is a manual REST download, validation, an optional PostgreSQL write, and the local JSON snapshot. The WebSocket collector, feature jobs, FastAPI, and Streamlit are not running. Details are in [docs/architecture.md](docs/architecture.md).
 
 ## Current implementation status
 
@@ -86,11 +86,12 @@ Implemented:
 - The product specification and the architecture description.
 - A public REST client for `GET /products/{product_id}/candles`.
 - Validation, pagination, deduplication, and local backfill snapshots for BTC-USD and ETH-USD at 60-second and 300-second granularity.
+- PostgreSQL storage for markets, historical candles, and ingestion jobs, including Alembic migrations.
 
 Not implemented, and not claimed as working:
 
 - WebSocket streaming, reconnect, and trade-to-candle aggregation.
-- PostgreSQL, migrations, and continuous ingestion jobs.
+- Continuous ingestion jobs, features, scores, and regimes.
 - Feature engineering, statistical models, Isolation Forest, Gaussian mixtures, and MLflow.
 - FastAPI endpoints and the Streamlit dashboard.
 - Docker, GitHub Actions, and AWS deployment.
@@ -159,6 +160,53 @@ uv run marketwatch-history --product ETH-USD --start 2026-12-09T14:00:00Z --end 
 Use an end time that is already in the past. The same command through the module is `uv run python -m marketwatch.ingestion`.
 
 The summary prints the product, candle count, first and last timestamps, granularity, missing-interval count, output path, and `Provenance: backfill`.
+
+`--persist` chooses where the validated candles go:
+
+- `json` is the default. It writes the snapshot and does not open PostgreSQL.
+- `database` stores candles and an ingestion job. It does not write a snapshot.
+- `both` writes the snapshot and the database.
+
+## PostgreSQL
+
+Local PostgreSQL is a Docker Compose service with a named volume and a health check. The port is published on `127.0.0.1`. `POSTGRES_PORT` selects the host port and defaults to 5432. The password in `.env.example` is only for that local database.
+
+```powershell
+Copy-Item .env.example .env
+docker compose up -d --wait
+uv run alembic upgrade head
+```
+
+`alembic` reads `DATABASE_URL`. The application also reads a local `.env` file without overriding variables already set in the shell. `uv run alembic downgrade base` removes the tables this migration created.
+
+Store a small download and keep the JSON snapshot as well:
+
+```powershell
+uv run marketwatch-history --product BTC-USD --start 2026-12-11T13:00:00Z --end 2026-12-11T13:30:00Z --granularity 60 --persist both
+```
+
+Running that command again inserts no second copy of an identical candle. A candle with the same market, granularity, and bucket time but different prices is rejected, and the earlier row stays as it was. The candle write and the job's success update share one transaction, so a rejected batch is not partially committed. The job row itself is committed first as `running`, then marked `succeeded` or `failed`.
+
+Useful checks:
+
+```sql
+SELECT m.product_id, c.bucket_time, c.open, c.close, c.volume, c.provenance
+FROM candles AS c
+JOIN markets AS m ON m.id = c.market_id
+WHERE m.product_id = 'BTC-USD'
+  AND c.granularity_seconds = 60
+  AND c.bucket_time >= TIMESTAMPTZ '2026-12-11T13:00:00Z'
+  AND c.bucket_time < TIMESTAMPTZ '2026-12-11T13:30:00Z'
+ORDER BY c.bucket_time;
+
+SELECT id, status, received_count, persisted_count, missing_count, error_detail
+FROM ingestion_jobs
+ORDER BY id;
+```
+
+The schema is `markets`, `candles`, and `ingestion_jobs`. Candle identity is unique on market, granularity, and bucket timestamp. Prices and volume are PostgreSQL `NUMERIC`. Timestamps are `timestamptz`.
+
+`uv run pytest` includes those database tests. They need the Compose database on `localhost:5432` and create `marketwatch_test` and `marketwatch_migration` themselves. They do not call Coinbase.
 
 Known limits of this historical feed:
 

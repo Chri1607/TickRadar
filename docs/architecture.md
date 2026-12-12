@@ -10,7 +10,7 @@ The package layout comes from Milestone 01. Milestone 02 fills the historical RE
 | --- | --- | --- | --- |
 | Ingestion | `marketwatch.ingestion` | Historical REST candles, validation, pagination, JSON snapshots | WebSocket, reconnect, trade parsing |
 | Aggregation | `marketwatch.aggregation` | Package boundary only | Build candles from trades. Not used by the REST downloader. |
-| Database | `marketwatch.database` | Package boundary only | PostgreSQL schema, migrations, upserts |
+| Database | `marketwatch.database` | Markets, historical candles, ingestion jobs, Alembic | Raw trades, features, scores, regimes |
 | Features | `marketwatch.features` | Package boundary only | Causal returns, volume, volatility, cross-asset |
 | Models | `marketwatch.models` | Package boundary only | Baseline rules, Isolation Forest, GMM |
 | Evaluation | `marketwatch.evaluation` | Package boundary only | Temporal splits, scorecards, MLflow records |
@@ -21,11 +21,11 @@ The package layout comes from Milestone 01. Milestone 02 fills the historical RE
 | This document | `docs/architecture.md` | Written | Updated when a boundary becomes real |
 | Toolchain | `pyproject.toml`, `uv.lock` | pytest, Ruff, and `httpx` | Further libraries added when code imports them |
 
-The WebSocket client, database driver, model code, HTTP API, dashboard, and containers are not implemented.
+The WebSocket client, model code, HTTP API, and dashboard are not implemented. PostgreSQL is limited to the historical candle path below.
 
 ## Implemented historical REST path
 
-Milestone 02 downloads exchange candles. It does not aggregate trades, and it does not write PostgreSQL.
+The downloader fetches exchange candles and does not aggregate trades. PostgreSQL is a separate step, used only when `--persist` is `database` or `both`.
 
 ```text
 CLI or fetch_historical_candles
@@ -39,7 +39,36 @@ CLI or fetch_historical_candles
 
 `CoinbaseRestClient` is an `httpx.Client` with a 5-second connect timeout and a 15-second read timeout. `start` and `end` are sent together as Unix seconds. Pages cover at most 299 buckets because the exchange rejects a selection above 300 candles and may include one candle before `start`. The default request cap is 8 and the hard cap is 24. Transient failures retry at most 3 times. Invalid payloads do not retry.
 
-One-minute and five-minute series are selected with `granularity=60` and `granularity=300`. They are the exchange's own buckets. `marketwatch.aggregation` remains empty until trades are folded into candles locally. A REST snapshot must stay labeled `backfill`, including when a later milestone copies it into PostgreSQL.
+One-minute and five-minute series are selected with `granularity=60` and `granularity=300`. They are the exchange's own buckets. `marketwatch.aggregation` remains empty until trades are folded into candles locally.
+
+## PostgreSQL persistence
+
+`--persist json` still ends at the snapshot and never opens a connection. `--persist database` and `--persist both` continue:
+
+```text
+validated HistoricalCandles
+  -> ingestion_jobs row, status running, committed
+  -> one transaction:
+       insert candles
+       ON CONFLICT DO NOTHING for the same market, granularity, and bucket
+       compare skipped rows with the stored values
+       mark the job succeeded
+  -> on conflict or database error:
+       roll back that transaction
+       mark the job failed in a new transaction
+```
+
+Identical candles are skipped. Different values for the same identity raise `CandleConflictError` and leave the stored candle unchanged. No partial candle batch remains from the failed transaction.
+
+Tables:
+
+| Table | Role |
+| --- | --- |
+| `markets` | `product_id`, base asset, quote asset |
+| `candles` | UTC `bucket_time`, granularity, OHLC, volume, provenance, `ingested_at` |
+| `ingestion_jobs` | Requested range, status, received count, persisted count, missing count, error text |
+
+`candles` is unique on `(market_id, granularity_seconds, bucket_time)`. That unique index is also the historical range index. Prices and volume use unbounded `NUMERIC`. Timestamps are `timestamptz`. Check constraints reject non-positive prices, negative volume, inconsistent OHLC, and unknown provenance. Alembic revision `0001_initial` creates and drops these tables. The application does not call `create_all`.
 
 ## Why this is a modular monolith
 

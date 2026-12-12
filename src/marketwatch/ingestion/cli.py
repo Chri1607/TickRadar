@@ -7,6 +7,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from marketwatch.database.errors import DatabaseError
+from marketwatch.database.persist import StoredIngestionJob, persist_historical_candles
 from marketwatch.ingestion.candles import (
     SUPPORTED_GRANULARITIES,
     SUPPORTED_PRODUCTS,
@@ -57,6 +59,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--max-requests", type=int, default=DEFAULT_MAX_REQUESTS)
+    parser.add_argument(
+        "--persist",
+        choices=("json", "database", "both"),
+        default="json",
+        help=(
+            "json writes a local snapshot and does not need PostgreSQL. "
+            "database stores candles and an ingestion job. both does both."
+        ),
+    )
     return parser
 
 
@@ -76,8 +87,13 @@ def run(argv: list[str] | None = None, *, client: CoinbaseRestClient | None = No
             )
     else:
         download = _download(client, args.product, start, end, args.granularity, args.max_requests)
-    path = save_snapshot(download, Path(args.output))
-    print_summary(download, path)
+    snapshot_path = None
+    job = None
+    if args.persist in {"json", "both"}:
+        snapshot_path = save_snapshot(download, Path(args.output))
+    if args.persist in {"database", "both"}:
+        job = persist_historical_candles(download)
+    print_summary(download, snapshot_path, job)
     return 0
 
 
@@ -104,7 +120,7 @@ def main(argv: list[str] | None = None) -> None:
     """CLI entry point. Validation and HTTP failures exit non-zero."""
     try:
         code = run(argv)
-    except IngestionError as exc:
+    except (IngestionError, DatabaseError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         code = 1
     raise SystemExit(code)
@@ -124,7 +140,11 @@ def parse_cli_timestamp(text: str, name: str) -> datetime:
     return require_utc(parsed, name)
 
 
-def print_summary(download: HistoricalCandles, path: Path) -> None:
+def print_summary(
+    download: HistoricalCandles,
+    path: Path | None,
+    job: StoredIngestionJob | None = None,
+) -> None:
     """Print the download result. This does not invent missing prices."""
     if download.candles:
         first = format_utc(download.candles[0].timestamp)
@@ -148,7 +168,13 @@ def print_summary(download: HistoricalCandles, path: Path) -> None:
     if download.dropped_out_of_range:
         print(f"Dropped out-of-range candles: {download.dropped_out_of_range}")
     print("Provenance: backfill")
-    print(f"Output: {path}")
+    if path is not None:
+        print(f"Output: {path}")
+    if job is not None:
+        already_stored = job.received_count - job.persisted_count
+        print(f"Database job: {job.id} {job.status}")
+        print(f"Inserted: {job.persisted_count}")
+        print(f"Already stored: {already_stored}")
 
 
 if __name__ == "__main__":
