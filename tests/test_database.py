@@ -9,12 +9,10 @@ from decimal import Decimal
 from pathlib import Path
 
 import httpx
-import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import inspect, text
-from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from marketwatch.database.errors import CandleConflictError, DatabaseConfigError, PersistenceError
@@ -35,9 +33,6 @@ from marketwatch.ingestion.client import CoinbaseRestClient
 from marketwatch.ingestion.history import HistoricalCandles
 
 START = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
-ADMIN_URL = "postgresql://marketwatch:marketwatch@localhost:5432/postgres"
-TEST_DATABASE = "marketwatch_test"
-MIGRATION_DATABASE = "marketwatch_migration"
 
 
 def test_missing_database_url_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -55,23 +50,29 @@ def test_plain_postgresql_url_uses_the_psycopg_driver() -> None:
     assert settings.url.endswith("/marketwatch")
 
 
-def test_alembic_upgrade_and_downgrade_on_a_fresh_database() -> None:
-    _recreate_database(MIGRATION_DATABASE)
-    url = _sqlalchemy_url(MIGRATION_DATABASE)
+def test_alembic_upgrade_and_downgrade_on_a_fresh_database(new_database) -> None:
+    url = new_database()
     _alembic(url, "upgrade", "head")
     engine = create_db_engine(url)
     try:
         names = set(inspect(engine).get_table_names())
-        assert {"markets", "candles", "ingestion_jobs", "quality_gaps"} <= names
+        assert {"markets", "candles", "ingestion_jobs", "quality_gaps", "sync_checkpoints"} <= names
         _alembic(url, "downgrade", "base")
         remaining = set(inspect(engine).get_table_names())
         assert "markets" not in remaining
         assert "candles" not in remaining
         assert "ingestion_jobs" not in remaining
         assert "quality_gaps" not in remaining
+        assert "sync_checkpoints" not in remaining
         _alembic(url, "upgrade", "head")
         restored = set(inspect(engine).get_table_names())
-        assert {"markets", "candles", "ingestion_jobs", "quality_gaps"} <= restored
+        assert {
+            "markets",
+            "candles",
+            "ingestion_jobs",
+            "quality_gaps",
+            "sync_checkpoints",
+        } <= restored
     finally:
         engine.dispose()
 
@@ -370,9 +371,8 @@ def _one_download() -> HistoricalCandles:
 
 
 @pytest.fixture(scope="session")
-def postgres_url() -> str:
-    _recreate_database(TEST_DATABASE)
-    url = _sqlalchemy_url(TEST_DATABASE)
+def postgres_url(new_database) -> str:
+    url = new_database()
     _alembic(url, "upgrade", "head")
     return url
 
@@ -384,7 +384,7 @@ def db_session(postgres_url: str):
     with factory() as session:
         session.execute(
             text(
-                "TRUNCATE TABLE quality_gaps, ingestion_jobs, candles, markets "
+                "TRUNCATE TABLE sync_checkpoints, quality_gaps, ingestion_jobs, candles, markets "
                 "RESTART IDENTITY CASCADE"
             )
         )
@@ -404,35 +404,6 @@ def _candle(
     moment = START + timedelta(minutes=minute)
     seconds = int((moment - datetime(1970, 1, 1, tzinfo=UTC)).total_seconds())
     return parse_candle(product, 60, [seconds, "10", "40", "20", close, volume])
-
-
-def _recreate_database(name: str) -> None:
-    try:
-        connection = psycopg.connect(ADMIN_URL, autocommit=True)
-    except psycopg.OperationalError as exc:
-        pytest.fail(
-            "PostgreSQL is not available at localhost:5432. "
-            f"Start it with docker compose up -d --wait. {exc}"
-        )
-    with connection:
-        connection.execute(
-            """
-            SELECT pg_terminate_backend(pid)
-            FROM pg_stat_activity
-            WHERE datname = %s AND pid <> pg_backend_pid()
-            """,
-            (name,),
-        )
-        connection.execute(f'DROP DATABASE IF EXISTS "{name}"')
-        connection.execute(f'CREATE DATABASE "{name}"')
-
-
-def _sqlalchemy_url(database: str) -> str:
-    return (
-        make_url(ADMIN_URL)
-        .set(drivername="postgresql+psycopg", database=database)
-        .render_as_string(hide_password=False)
-    )
 
 
 def _alembic(url: str, action: str, revision: str) -> None:

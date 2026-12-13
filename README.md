@@ -46,19 +46,20 @@ Python 3.12 is pinned in `.python-version`. The default `python` on a workstatio
 
 ## Architecture summary
 
-The codebase is a modular monolith. One package, `marketwatch`, owns the future pipeline. Subpackages reserve the boundaries without implementing them:
+The codebase is a modular monolith. The `marketwatch` package contains the working ingestion, aggregation, quality, persistence, and sync code. Features, models, evaluation, API, and dashboard packages reserve space for later milestones.
 
 ```text
 src/marketwatch/
   ingestion/      Historical REST candles and the live WebSocket trade feed
   aggregation/    1-minute and 5-minute candles built from live trades
+  quality/        deduplication, gap tracking, and bounded recovery
   database/       PostgreSQL models, repositories, Alembic migrations
   features/       causal feature transforms
   models/         baseline, Isolation Forest, GMM
   evaluation/     temporal splits and scorecards
   api/            FastAPI
   dashboard/      Streamlit and Plotly
-  services/       backfill, replay, and scoring jobs
+  services/       incremental sync, scheduler, and status
 ```
 
 Later, the collector and the training jobs will be separate processes started from this same package. The dashboard will call FastAPI, and FastAPI will read PostgreSQL. The browser will not connect to the database, and an HTTP request will not start the collector or fit a model.
@@ -74,11 +75,23 @@ flowchart LR
   api --> db
 ```
 
-That diagram is the target system. The running slice is a manual REST download, an optional PostgreSQL write, a local JSON snapshot, a live WebSocket trade stream, in-memory aggregation into 1-minute and 5-minute candles, and one bounded quality pass that can repair a hole from REST. Feature jobs, FastAPI, and Streamlit are not running. Details are in [docs/architecture.md](docs/architecture.md).
+That diagram is the target system. The running pipeline is below. Feature jobs, FastAPI, and Streamlit are not running. Details are in [docs/architecture.md](docs/architecture.md).
+
+```mermaid
+flowchart TB
+  rest["Coinbase REST candles"] --> sync["Incremental sync"]
+  ws["Coinbase WebSocket"] --> quality["Quality and recovery"]
+  quality --> rest
+  ws --> agg["In-memory 1m and 5m candles"]
+  sync --> db[("PostgreSQL")]
+  quality --> db
+  schedule["Scheduler"] --> sync
+  status["Status command"] --> db
+```
 
 ## Current implementation status
 
-Milestone 06 — data quality and recovery — is the latest implemented slice.
+Milestone 07 — incremental jobs and monitoring — is the latest implemented slice.
 
 Implemented:
 
@@ -86,15 +99,16 @@ Implemented:
 - The product specification and the architecture description.
 - A public REST client for `GET /products/{product_id}/candles` and the recent-trades route.
 - Validation, pagination, deduplication, and local backfill snapshots for BTC-USD and ETH-USD at 60-second and 300-second granularity.
-- PostgreSQL storage for markets, candles, ingestion jobs, and quality notes, including Alembic migrations.
+- PostgreSQL storage for markets, candles, ingestion jobs, quality notes, and sync checkpoints, including Alembic migrations.
 - A public WebSocket collector for individual BTC-USD and ETH-USD trades, with bounded reconnects.
 - An in-memory aggregator that folds those trades into 60-second and 300-second candles.
 - A bounded quality pass: trade identity, gap notes, one REST repair, reconciliation, and an optional database write.
+- Incremental sync of closed 60-second and 300-second candles, a per-series checkpoint, a single-process scheduler, and a status report.
 
 Not implemented, and not claimed as working:
 
 - A durable raw-trade table. Recent prints stay in a bounded in-memory sample.
-- Continuous ingestion jobs, features, scores, and regimes.
+- Feature jobs, scores, and regimes. The sync scheduler is not a feature pipeline.
 - Feature engineering, statistical models, Isolation Forest, Gaussian mixtures, and MLflow.
 - FastAPI endpoints and the Streamlit dashboard.
 - Docker, GitHub Actions, and AWS deployment.
@@ -219,7 +233,7 @@ ORDER BY id;
 
 The schema is `markets`, `candles`, and `ingestion_jobs`. Candle identity is unique on market, granularity, and bucket timestamp. Prices and volume are PostgreSQL `NUMERIC`. Timestamps are `timestamptz`.
 
-`uv run pytest` includes those database tests. They need the Compose database on `localhost:5432` and create `marketwatch_test`, `marketwatch_migration`, and `marketwatch_quality` themselves. They do not call Coinbase.
+`uv run pytest` includes those database tests. They need the Compose database on `127.0.0.1:5432`. Each session creates uniquely named test databases and removes only those databases during teardown. They do not call Coinbase.
 
 ## Live trades
 
@@ -339,6 +353,29 @@ The printed counters mean:
 | Unresolved intervals | Candle decisions left open, plus trade-id ranges that stayed unresolved |
 | Final / partial | Aggregator observation windows. Final is not lossless delivery |
 
+## Incremental sync and status
+
+`marketwatch-sync` downloads only closed candles the checkpoint does not yet cover, plus a small overlap. The default overlap is 2 buckets. The lookback defaults to 120 minutes and cannot exceed 1440. It sets the initial range when no checkpoint or `--since` exists and bounds the search for older gaps. The open bucket is not stored. Run `uv run alembic upgrade head` first. Revision `0004_sync_checkpoints` adds the checkpoint table and the job columns. Revision `0005_gap_evidence` adds `last_attempt_at` and `conflict_kind` to quality notes. Initial `--since` must align with the requested UTC bucket size. Lookbacks round down to the start of the containing bucket.
+
+A checkpoint is one row per product and granularity. `covered_until` is the exclusive end of the interval that was fetched and recorded. It advances only in the same transaction as the candles and the quality notes, and only forward. It is not the latest candle time. Only independent evidence such as a covered live interval without trades establishes `empty`. A missing REST candle without such evidence stays unresolved. The sync output separates confirmed `empty` intervals from `missing` buckets. A failed candle transaction leaves the checkpoint unchanged. Recording a failure requires a working database.
+
+Repeating a run is safe. Identical candles are skipped. The same OHLCV from a different provenance is recorded as a conflict and skipped, so the overlap does not roll the batch back. Different OHLCV fails that series and does not change the stored row. A REST candle does not close a trade-id gap. Up to 8 unresolved candle buckets inside the lookback can extend the range after `--gap-retry-seconds` (default 900). Unsuccessful dedicated attempts restart the wait from `last_attempt_at`, preserving `detected_at`. Forward progress, normal overlap and contiguous downloads can encounter gaps independently of this delay.
+
+The scheduler is one thread in this process, so its cycles cannot overlap. A second process exits with code 2 while PostgreSQL advisory lock 714071 is held. That lock does not fail another process's running job. After a crash the old `running` row stays until someone inspects it. A failed cycle does not cancel later cycles. Transient Coinbase and candle transaction errors are retried up to `--max-retries` extra times (default 2, maximum 8) inside the job. Retryable HTTP responses respect a valid `Retry-After` up to 30 seconds with the default client. Importing the package does not start the loop.
+
+`marketwatch-status` reads the database. The product and granularity flags check for missing checkpoints across the specified combinations. An omitted dimension includes all its supported values when the other is supplied. Job history, freshness listings, health and quality counts remain global. Health uses the latest incremental job per series, independently of backfills. `processed_coverage_complete` requires a checkpoint, no open gaps and no OHLCV or unclassified conflicts. Provenance-only conflicts are counted separately. `requested_series_covered` is null without a selection and false if any requested checkpoint is missing. In the latter case `data_complete` is always false. `--limit` accepts 1 through 1000 recent jobs. Database read failures exit 1 and configuration errors exit 2. A fresh successful job can still sit next to unresolved gaps. Freshness is the age of the checkpoint. The latest stored candle is labeled separately. `--json` prints the same report. Exit 0 means the report was read, not that history is complete.
+
+```powershell
+uv run marketwatch-sync --product BTC-USD --granularity 60 --since 2026-12-13T14:00:00Z
+uv run marketwatch-sync --product BTC-USD --granularity 60 --lookback-minutes 120
+uv run marketwatch-sync --product BTC-USD --product ETH-USD --granularity 60 --granularity 300 --schedule --interval 60 --max-cycles 2
+uv run marketwatch-status
+uv run marketwatch-status --json
+uv run marketwatch-status --product ETH-USD --granularity 300
+```
+
+`--product` is required. Repeat it for both markets. Repeat `--granularity` for 60 and 300; the default is 60. `--schedule` repeats until Ctrl+C or `--max-cycles`. Without `--schedule` the command runs once. A series failure exits 1. A missing database URL, a bad `--since`, or a busy lock exits 2. Ctrl+C exits 130.
+
 ## Linting and tests
 
 ```powershell
@@ -355,6 +392,7 @@ uv run pytest
 - Live trades exist only while the collector is connected. `marketwatch-quality` can fold a recent missing print into a still-open bucket, or replace a closed incomplete bucket with a REST candle. Prints older than the REST page cap stay unresolved. `marketwatch-live` and `marketwatch-aggregate` do not do that repair.
 - A live candle is `final` only for a bucket one subscribed session watched from its start through its end. That is an observation window, not a lossless exchange capture. A confirmed trade-id hole makes the bucket incomplete even when the socket stayed up. A partial candle is not stored as complete history. A late trade is dropped from every requested granularity, and the local clock can close a bucket before a delayed print arrives.
 - REST history is labeled `backfill`. Live aggregates are labeled `live`. A candle rebuilt from recovered prints is labeled `recovered`. The in-memory deduplicator keeps 4096 trades. There is no raw-trade table.
+- Incremental sync runs in one process. The advisory lock stops a second process from starting, and it is released when that process exits. A crashed run can leave a `running` job that the next process does not mark failed. The scheduler is not distributed, and it does not start on import.
 - Anomaly scores will not be evidence of fraud or of a future crash.
 - There is no trading execution, brokerage login, agent, or retrieval workflow in this project.
 - Nothing in this repository deploys to AWS or spends cloud budget.

@@ -23,6 +23,8 @@ marketwatch-history = "marketwatch.ingestion.cli:main"
 marketwatch-live = "marketwatch.ingestion.live:main"
 marketwatch-aggregate = "marketwatch.aggregation.cli:main"
 marketwatch-quality = "marketwatch.quality.cli:main"
+marketwatch-sync = "marketwatch.services.cli:main"
+marketwatch-status = "marketwatch.services.status:main"
 
 [dependency-groups]
 dev = [

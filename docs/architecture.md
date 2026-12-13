@@ -1,6 +1,6 @@
 # Architecture
 
-Status: target design for the platform. Milestones 02 and 03 implement historical Coinbase REST candles, JSON snapshots, and PostgreSQL. Milestone 04 adds the live trade WebSocket. Milestone 05 aggregates those trades into 1-minute and 5-minute candles in memory. Milestone 06 deduplicates trades, records gaps, and repairs a bounded hole from REST. Models, the API, and the dashboard are still planned.
+Status: target design for the platform. Milestones 02 and 03 implement historical Coinbase REST candles, JSON snapshots, and PostgreSQL. Milestone 04 adds the live trade WebSocket. Milestone 05 aggregates those trades into 1-minute and 5-minute candles in memory. Milestone 06 deduplicates trades, records gaps, and repairs a bounded hole from REST. Milestone 07 keeps closed history current with incremental sync, checkpoints, a single-process scheduler, and a status command. Models, the API, and the dashboard are still planned.
 
 ## Implemented now and later
 
@@ -8,16 +8,16 @@ The package layout comes from Milestone 01. Milestone 02 fills the historical RE
 
 | Component | Package | Implemented now | Later responsibility |
 | --- | --- | --- | --- |
-| Ingestion | `marketwatch.ingestion` | Historical REST candles, recent REST trades, and a live matches/heartbeat WebSocket | Scheduled sync |
+| Ingestion | `marketwatch.ingestion` | Historical REST candles, recent REST trades, and a live matches/heartbeat WebSocket | Additional feeds |
 | Aggregation | `marketwatch.aggregation` | 60-second and 300-second candles from validated trades, in memory | Feature inputs |
-| Quality | `marketwatch.quality` | Dedup, gap notes, one bounded REST repair, reconciliation, optional persist | Scheduled jobs and monitoring |
-| Database | `marketwatch.database` | Markets, candles, ingestion jobs, quality notes, Alembic | Features, scores, regimes |
+| Quality | `marketwatch.quality` | Dedup, gap notes, one bounded REST repair, reconciliation, optional persist | Further recovery policies |
+| Database | `marketwatch.database` | Markets, candles, ingestion jobs, quality notes, checkpoints, Alembic | Features, scores, regimes |
 | Features | `marketwatch.features` | Package boundary only | Causal returns, volume, volatility, cross-asset |
 | Models | `marketwatch.models` | Package boundary only | Baseline rules, Isolation Forest, GMM |
 | Evaluation | `marketwatch.evaluation` | Package boundary only | Temporal splits, scorecards, MLflow records |
 | API | `marketwatch.api` | Package boundary only | FastAPI read models and health |
 | Dashboard | `marketwatch.dashboard` | Package boundary only | Streamlit pages and Plotly charts |
-| Jobs | `marketwatch.services` | Package boundary only | Backfill, replay, scoring processes |
+| Jobs | `marketwatch.services` | Incremental sync, scheduler, persistent status | Replay and scoring processes |
 | Product contract | `docs/product-spec.md` | Written | Remains the scope reference |
 | This document | `docs/architecture.md` | Written | Updated when a boundary becomes real |
 | Toolchain | `pyproject.toml`, `uv.lock` | pytest, Ruff, and `httpx` | Further libraries added when code imports them |
@@ -155,7 +155,7 @@ Known limits of this repair:
 - Gap tracking follows at most 32 active ranges, including after a split. A further range is marked unresolved immediately.
 - Each product has its own reconnect arm. REST runs off the event loop. Cancelling the wait does not cancel the HTTP call.
 - Heartbeats can open a trailing hole. They do not fill it, and the first heartbeat before any trade is only a baseline.
-- There is no scheduler. The next run is another manual command. One writer is assumed for quality notes.
+- `marketwatch-quality` does not schedule a later pass. Continuous catch-up is `marketwatch-sync`. One writer is assumed for quality notes.
 
 ## PostgreSQL persistence
 
@@ -182,10 +182,71 @@ Tables:
 | --- | --- |
 | `markets` | `product_id`, base asset, quote asset |
 | `candles` | UTC `bucket_time`, granularity, OHLC, volume, provenance (`backfill`, `live`, `recovered`; the check also allows `estimated` and `synthetic`), `ingested_at` |
-| `ingestion_jobs` | Requested range, status, received count, persisted count, missing count, error text |
+| `ingestion_jobs` | Requested range, status, `job_type` (`backfill` or `incremental`), received, persisted, skipped, and missing counts, error text. Duration is `completed_at - started_at` |
 | `quality_gaps` | A trade-id range or a candle bucket note: kind, status, optional granularity and bucket, optional id span, detail, detected time |
+| `sync_checkpoints` | One row per market and granularity. `covered_until` is the exclusive end of the processed interval |
 
-`candles` is unique on `(market_id, granularity_seconds, bucket_time)`. That unique index is also the historical range index. Prices and volume use unbounded `NUMERIC`. Timestamps are `timestamptz`. Check constraints reject non-positive prices, negative volume, inconsistent OHLC, and unknown provenance. Alembic revision `0001_initial` creates the first three tables. Revision `0002_quality` adds `quality_gaps` and allows provenance `recovered`. The application does not call `create_all`.
+`candles` is unique on `(market_id, granularity_seconds, bucket_time)`. That unique index is also the historical range index. Prices and volume use unbounded `NUMERIC`. Timestamps are `timestamptz`. Check constraints reject non-positive prices, negative volume, inconsistent OHLC, and unknown provenance. Alembic revision `0001_initial` creates the first three tables. Revision `0002_quality` adds `quality_gaps` and allows provenance `recovered`. Revision `0003_quality_bounds` rejects a trade-id note whose end is before its start. Revision `0004_sync_checkpoints` adds `sync_checkpoints` plus `job_type` and `skipped_count` on `ingestion_jobs`. Existing job rows stay `backfill` with a skipped count of zero. The application does not call `create_all`. Downgrade of `0004` drops only those new objects.
+
+Revision `0005_gap_evidence` adds nullable `last_attempt_at` and `conflict_kind` to `quality_gaps`. It reclassifies the old sync omission message as unresolved and recognizes the old provenance-only message. Other conflict notes remain unclassified. Downgrade drops the columns while retaining the conservative gap status.
+
+## Incremental synchronization
+
+`marketwatch-sync` keeps closed candles current without downloading the whole history again. `marketwatch-status` reads the result. Neither command starts when its module is imported.
+
+```mermaid
+flowchart TB
+  rest["Coinbase REST candles"]
+  ws["Coinbase WebSocket trades"]
+  history["Historical fetch M02"]
+  live["Live collector M04"]
+  agg["In-memory OHLCV M05"]
+  quality["Quality and recovery M06"]
+  sync["Incremental sync M07"]
+  schedule["Single-process scheduler"]
+  db[("PostgreSQL M03")]
+
+  rest --> history
+  history --> sync
+  ws --> live
+  live --> agg
+  live --> quality
+  rest --> quality
+  quality --> db
+  schedule --> sync
+  sync --> db
+  db --> status["marketwatch-status"]
+```
+
+The diagram is the running pipeline through Milestone 07. Feature jobs, FastAPI, and Streamlit are not in it.
+
+For each product and granularity the job does this:
+
+1. Read the checkpoint and any unresolved candle notes that are due. Choose the half-open range before any job row is written. The end is the start of the bucket that contains the current UTC time, so the unfinished candle is never stored. A range that would exceed `max_requests` is refused here and does not leave a job.
+2. Commit an `ingestion_jobs` row with status `running` and `job_type` `incremental`.
+3. Fetch that range with the existing REST client and `fetch_historical_candles`. A caught-up series with no overlap skips this call.
+4. In one transaction, insert new candles, write quality notes, advance the checkpoint, and mark the job succeeded.
+5. If that transaction or the fetch fails, roll back the candle transaction and mark the job failed in a later transaction. The checkpoint stays where it was. A value conflict is recorded separately after rollback, with the job ID and bucket. Failure records require a reachable database. A series that fails during setup can have no job row. The next series is still attempted.
+
+An empty database does not invent a start. The command needs `--since` or `--lookback-minutes`. The default lookback is 120 minutes and the maximum is 1440. `max_requests` still caps the Coinbase pages, default 8 and never above 24.
+
+When a checkpoint exists, `--since` is ignored. The next start is `covered_until` minus the overlap. The default overlap is 2 closed buckets. A caught-up series with overlap 0 and no due gaps records a succeeded job and does not call Coinbase. The checkpoint never moves backward.
+
+`covered_until` is the exclusive end of the processed interval. An omitted REST bucket without a stored row is unresolved unless evidence already establishes emptiness or a conflict. Only independent coverage, such as a complete live interval with no trades, establishes an empty interval. Initial explicit starts must align to the UTC bucket. Lookback starts round down.
+
+Overlap is safe under the existing conflict rule. Identical OHLCV and provenance are skipped. The same OHLCV with a different provenance is not sent to `insert_candles`, because that would roll the batch back. The sync writes a candle conflict note, skips the row, and still advances the checkpoint. Different OHLCV fails the job, rolls back the new rows, and does not advance the checkpoint. The stored candle stays.
+
+Up to eight open candle notes within the lookback may extend a request if the widened range fits the page budget. Dedicated recovery waits `--gap-retry-seconds` (default 900) from `last_attempt_at`, falling back to `detected_at`. A failed job defers open notes throughout the planned range, even if a page failed early. Repeated omissions also refresh the attempt time without changing original detection. Normal overlap, forward synchronization and the contiguous range to an older gap can encounter any intervening bucket independently of its retry timer. A validated inserted or matching candle resolves an open candle note. Conflict notes survive subsequent omissions and matches. Candle repair cannot resolve trade-ID gaps.
+
+The forward range that the checkpoint does not yet cover is retried on the next run. The space between those runs is the schedule interval, or the next manual command. It is not a tight loop. Inside one job, a transient Coinbase connection error, a retryable HTTP status, or a transient error in the candle transaction is tried again up to `--max-retries` extra times. The default is 2 and the maximum is 8. The delays are 0.5s, 1s, 2s, and so on, capped at 8s. For retryable responses including HTTP 429, the default client also passes a valid Retry-After delay capped at 30 seconds. The longer delay wins. The CLI shares this budget across fetch and persistence. A database retry uses a fresh transaction and the downloaded candles. Initial connection and job creation precede the retry loop. Value conflicts and permanent HTTP errors are not retried.
+
+The scheduler is a loop in the calling thread. It uses a monotonic clock for the sleep and UTC for market intervals. `--max-cycles` stops it after a bound. Ctrl+C finishes the cycle already running, then stops; the sleep is sliced so shutdown does not wait out the whole interval. A failed cycle is logged and the next cycle still runs.
+
+Overlap protection has two layers. This process cannot run two cycles at once, because the loop is one thread and a non-blocking lock skips a re-entrant call. A second process is stopped by PostgreSQL advisory lock `714071`, held until the command exits. If that lock is busy, the process exits 2. It does not mark the other process's `running` job as failed. The command detaches its lock connection from the pool before acquisition and closes it even on unlock failure. After a crash the lock dies with the connection, and the old `running` row stays for inspection. A new process may then start. There is no automatic stale-job sweeper, and the lock is not a cluster lease.
+
+`marketwatch-status` reads jobs, checkpoints, and quality notes. Global health uses the latest incremental job for each series, including failed first runs, independently of backfills and history limits. Processed coverage requires at least one checkpoint and no open notes (unresolved, confirmed, suspected or partial), OHLCV conflicts or unclassified candle conflicts. Provenance-only conflicts are warnings. Product and granularity filters check requested checkpoint combinations only. Other summaries and listings stay global. Any missing requested checkpoint forces `data_complete` false even when processed coverage is complete. Freshness is how far `covered_until` lags now: a series is fresh when that age is at most two bucket lengths. The latest stored candle is printed separately and is not coverage. A running job is the scheduler's in-progress status. The status command does not attach to the scheduler process. It exits 0 when it can read the database, including when the data is stale or incomplete. `--json` prints the same report.
+
+Logs use UTC timestamps and include the job id, product, and granularity. Database passwords are stripped before a message is logged or stored on the job.
 
 ## Why this is a modular monolith
 
@@ -203,6 +264,7 @@ Import direction is a convention in Milestone 01 because the packages do not yet
 ```text
 ingestion -> aggregation -> database
 quality -> ingestion, aggregation, database
+services -> ingestion, aggregation, database, quality
 database -> features -> models -> evaluation
 database -> api -> dashboard
 services orchestrate database, features, and models
@@ -259,7 +321,7 @@ flowchart TB
   api --> db
 ```
 
-The diagram is the target system. Milestone 02 implements only the REST candle request, the validation step in front of it, and a local JSON file in place of PostgreSQL. WebSocket collection, trade aggregation, features, models, FastAPI, and Streamlit are unchanged.
+The diagram above is the target system, including features, models, FastAPI, and Streamlit. Those pieces are not running. The implemented path is the Milestone 07 diagram earlier in this document.
 
 ## Ingestion pipeline
 
@@ -410,4 +472,4 @@ The cloud shape in the blueprint is a small lab, not a production trading platfo
 
 ## What is deliberately absent
 
-Milestone 02 adds the historical downloader and its tests. It does not add a base-class framework, a database, or a background scheduler. The other package docstrings still mark boundaries that have no runtime code.
+M07 runs the scheduler in the foreground. Distributed scheduling, feature jobs, model training, the API, and the dashboard remain future work.

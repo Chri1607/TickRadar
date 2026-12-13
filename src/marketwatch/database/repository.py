@@ -16,12 +16,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from marketwatch.database.errors import CandleConflictError, PersistenceError
-from marketwatch.database.models import CandleRow, IngestionJob, Market, QualityGap
+from marketwatch.database.models import CandleRow, IngestionJob, Market, QualityGap, SyncCheckpoint
 from marketwatch.ingestion.candles import Candle, require_product
 from marketwatch.ingestion.history import HistoricalCandles
 
@@ -153,38 +153,270 @@ def start_ingestion_job(session: Session, download: HistoricalCandles) -> Ingest
         requested_end=download.end,
         granularity_seconds=download.granularity,
         status="running",
+        job_type="backfill",
         received_count=len(download.candles),
         persisted_count=0,
         missing_count=len(download.missing_timestamps),
+        skipped_count=0,
     )
     session.add(job)
     session.flush()
     return job
 
 
-def complete_ingestion_job(session: Session, job_id: int, inserted: int) -> IngestionJob:
+def complete_ingestion_job(
+    session: Session,
+    job_id: int,
+    inserted: int,
+    *,
+    skipped: int | None = None,
+    received: int | None = None,
+    missing: int | None = None,
+) -> IngestionJob:
     """Mark a job succeeded and store how many new rows this run inserted."""
     job = session.get(IngestionJob, job_id)
     if job is None:
         raise PersistenceError(f"Ingestion job {job_id} does not exist.")
     job.status = "succeeded"
     job.persisted_count = inserted
+    if skipped is not None:
+        job.skipped_count = skipped
+    if received is not None:
+        job.received_count = received
+    if missing is not None:
+        job.missing_count = missing
     job.completed_at = datetime.now(UTC)
     session.flush()
     return job
 
 
-def fail_ingestion_job(session: Session, job_id: int, error: str) -> IngestionJob:
+def fail_ingestion_job(
+    session: Session,
+    job_id: int,
+    error: str,
+    *,
+    received: int | None = None,
+) -> IngestionJob:
     """Mark a job failed. Candle rows from the failed batch are not committed."""
     job = session.get(IngestionJob, job_id)
     if job is None:
         raise PersistenceError(f"Ingestion job {job_id} does not exist.")
     job.status = "failed"
     job.persisted_count = 0
+    if received is not None:
+        job.received_count = received
     job.error_detail = error[:4000]
     job.completed_at = datetime.now(UTC)
     session.flush()
     return job
+
+
+def start_incremental_job(
+    session: Session,
+    product_id: str,
+    granularity: int,
+    start: datetime,
+    end: datetime,
+) -> IngestionJob:
+    """Commit-ready running row for one incremental product and granularity.
+
+    Counts stay at zero until the fetch and the candle transaction finish.
+    The caller commits this row before either of those steps.
+    """
+    market = get_or_create_market(session, product_id)
+    job = IngestionJob(
+        market_id=market.id,
+        requested_start=start,
+        requested_end=end,
+        granularity_seconds=granularity,
+        status="running",
+        job_type="incremental",
+        received_count=0,
+        persisted_count=0,
+        missing_count=0,
+        skipped_count=0,
+    )
+    session.add(job)
+    session.flush()
+    return job
+
+
+def find_candle_row(
+    session: Session,
+    product_id: str,
+    granularity: int,
+    bucket: datetime,
+) -> CandleRow | None:
+    """Return the stored candle for one identity, if it exists."""
+    product = require_product(product_id)
+    return session.scalar(
+        select(CandleRow)
+        .join(Market)
+        .where(
+            Market.product_id == product,
+            CandleRow.granularity_seconds == granularity,
+            CandleRow.bucket_time == bucket,
+        )
+    )
+
+
+def get_checkpoint(session: Session, product_id: str, granularity: int) -> datetime | None:
+    """Return ``covered_until`` for one product and granularity."""
+    product = require_product(product_id)
+    row = session.scalar(
+        select(SyncCheckpoint)
+        .join(Market)
+        .where(
+            Market.product_id == product,
+            SyncCheckpoint.granularity_seconds == granularity,
+        )
+    )
+    if row is None:
+        return None
+    return _as_utc(row.covered_until)
+
+
+def advance_checkpoint(
+    session: Session,
+    product_id: str,
+    granularity: int,
+    covered_until: datetime,
+) -> datetime:
+    """Move a checkpoint forward. A value at or behind the current one is ignored."""
+    market = get_or_create_market(session, product_id)
+    target = _as_utc(covered_until)
+    row = session.scalar(
+        select(SyncCheckpoint).where(
+            SyncCheckpoint.market_id == market.id,
+            SyncCheckpoint.granularity_seconds == granularity,
+        )
+    )
+    if row is None:
+        session.add(
+            SyncCheckpoint(
+                market_id=market.id,
+                granularity_seconds=granularity,
+                covered_until=target,
+                updated_at=datetime.now(UTC),
+            )
+        )
+        session.flush()
+        return target
+    current = _as_utc(row.covered_until)
+    if target > current:
+        row.covered_until = target
+        row.updated_at = datetime.now(UTC)
+        session.flush()
+        return target
+    return current
+
+
+def list_checkpoints(session: Session) -> list[SyncCheckpoint]:
+    """Return every checkpoint, ordered by product and granularity."""
+    return list(
+        session.scalars(
+            select(SyncCheckpoint)
+            .join(Market)
+            .order_by(Market.product_id.asc(), SyncCheckpoint.granularity_seconds.asc())
+        ).all()
+    )
+
+
+def list_recent_jobs(session: Session, limit: int = 20) -> list[IngestionJob]:
+    """Return the newest ingestion jobs, newest first."""
+    return list(
+        session.scalars(select(IngestionJob).order_by(IngestionJob.id.desc()).limit(limit)).all()
+    )
+
+
+def list_due_candle_gaps(
+    session: Session,
+    product_id: str,
+    granularity: int,
+    *,
+    detected_before: datetime,
+    bucket_start: datetime,
+    bucket_end: datetime,
+    limit: int,
+) -> list[datetime]:
+    """Return unresolved candle buckets that are eligible for one retry.
+
+    Trade-id notes are not returned. A candle repair does not close them.
+    """
+    product = require_product(product_id)
+    rows = session.scalars(
+        select(QualityGap.bucket_time)
+        .join(Market)
+        .where(
+            Market.product_id == product,
+            QualityGap.kind == "candle",
+            QualityGap.status.in_(("unresolved", "confirmed", "suspected", "partial")),
+            QualityGap.granularity_seconds == granularity,
+            QualityGap.bucket_time.is_not(None),
+            QualityGap.bucket_time >= bucket_start,
+            QualityGap.bucket_time < bucket_end,
+            func.coalesce(QualityGap.last_attempt_at, QualityGap.detected_at) <= detected_before,
+        )
+        .order_by(QualityGap.bucket_time.asc())
+        .limit(limit)
+    ).all()
+    return [_as_utc(value) for value in rows if value is not None]
+
+
+def resolve_candle_note(
+    session: Session,
+    product_id: str,
+    granularity: int,
+    bucket: datetime,
+    *,
+    resolved_at: datetime,
+    detail: str,
+) -> None:
+    """Mark an existing candle note resolved. A missing note is left missing.
+
+    A conflict note is not changed. Clean candles do not gain a quality row.
+    """
+    market = get_or_create_market(session, product_id)
+    existing = session.scalar(
+        _gap_lookup(
+            market.id,
+            kind="candle",
+            granularity=granularity,
+            bucket_time=bucket,
+            from_trade_id=None,
+            to_trade_id=None,
+        )
+    )
+    if existing is None or existing.status == "conflict":
+        return
+    existing.status = "resolved"
+    existing.resolved_at = resolved_at
+    existing.detail = detail
+    session.flush()
+
+
+def touch_candle_gaps(
+    session: Session,
+    product_id: str,
+    granularity: int,
+    start: datetime,
+    end: datetime,
+    attempted_at: datetime,
+) -> None:
+    """Defer open candle notes in this attempted range, including overlap."""
+    market_id = select(Market.id).where(Market.product_id == product_id).scalar_subquery()
+    session.execute(
+        update(QualityGap)
+        .where(
+            QualityGap.market_id == market_id,
+            QualityGap.kind == "candle",
+            QualityGap.granularity_seconds == granularity,
+            QualityGap.bucket_time >= start,
+            QualityGap.bucket_time < end,
+            QualityGap.status.in_(("unresolved", "confirmed", "suspected", "partial")),
+        )
+        .values(last_attempt_at=attempted_at)
+    )
 
 
 def upsert_quality_gap(
@@ -200,6 +432,8 @@ def upsert_quality_gap(
     to_trade_id: int | None = None,
     detail: str = "",
     resolved_at: datetime | None = None,
+    conflict_kind: str | None = None,
+    attempted_at: datetime | None = None,
 ) -> QualityGap:
     """Insert a quality note or update its status. The identity is not duplicated.
 
@@ -231,11 +465,24 @@ def upsert_quality_gap(
             to_trade_id=to_trade_id,
             detail=detail or None,
             detected_at=detected_at,
+            last_attempt_at=attempted_at,
+            conflict_kind=conflict_kind,
             resolved_at=resolved_at,
         )
         session.add(row)
         session.flush()
         return row
+    if kind == "candle":
+        # A weaker observation cannot clear an audited conflict.
+        if existing.status == "conflict" and conflict_kind != "ohlcv":
+            return existing
+        if attempted_at is not None:
+            if existing.status == "empty":
+                return existing
+            existing.last_attempt_at = attempted_at
+            if existing.status in {"unresolved", "confirmed", "suspected", "partial"}:
+                return existing
+        existing.conflict_kind = conflict_kind
     existing.status = status
     existing.detail = detail or None
     existing.resolved_at = resolved_at

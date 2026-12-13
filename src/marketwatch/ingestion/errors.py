@@ -24,9 +24,10 @@ class CoinbaseConnectionError(CoinbaseError):
 class CoinbaseStatusError(CoinbaseError):
     """Coinbase returned an HTTP status that stops the download."""
 
-    def __init__(self, message: str, *, status_code: int) -> None:
+    def __init__(self, message: str, *, status_code: int, retry_after: float | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after = retry_after
 
 
 class CoinbasePayloadError(CoinbaseError):

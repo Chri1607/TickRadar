@@ -1,10 +1,10 @@
 # Product specification
 
-Status: product contract for the full platform. Milestone 02 implements historical REST candle backfill. Milestone 03 stores those validated candles in PostgreSQL. Milestone 04 streams live trades over WebSocket and does not store them. Milestone 05 aggregates those trades into 1-minute and 5-minute candles in memory and does not store the candles. Milestone 06 deduplicates trades, records gaps, and can repair a bounded hole from REST. Models, the API, and the dashboard described below are not implemented yet.
+Status: product contract for the full platform. Milestone 02 implements historical REST candle backfill. Milestone 03 stores those validated candles in PostgreSQL. Milestone 04 streams live trades over WebSocket and does not store them. Milestone 05 aggregates those trades into 1-minute and 5-minute candles in memory and does not store the candles. Milestone 06 deduplicates trades, records gaps, and can repair a bounded hole from REST. Milestone 07 incrementally syncs closed candles, records a checkpoint and a job for each run, and can repeat that on a timer. Models, the API, and the dashboard described below are not implemented yet.
 
 Source: `Market_Surveillance_ML_Master_Blueprint_2026 (1).pdf` (9 December 2026, v2.0). Where this repository's 18-milestone plan and the blueprint's original 30 milestones differ, the 18-milestone plan decides what is built now. The blueprint remains the source for the product, the data, and the engineering constraints.
 
-The blueprint's original Milestone 01 asked only for this specification. The reorganized Milestone 01 created the Python repository. Milestone 02 downloads Coinbase historical candles. Milestone 03 persists them in PostgreSQL. Milestone 04 collects live trades. Milestone 05 builds live candles from those trades and keeps them in memory. Milestone 06 repairs a bounded hole and can persist the reconciled candle. Durable storage of every raw trade, scheduled jobs, models, the API, and the dashboard remain later work.
+The blueprint's original Milestone 01 asked only for this specification. The reorganized Milestone 01 created the Python repository. Milestone 02 downloads Coinbase historical candles. Milestone 03 persists them in PostgreSQL. Milestone 04 collects live trades. Milestone 05 builds live candles from those trades and keeps them in memory. Milestone 06 repairs a bounded hole and can persist the reconciled candle. Milestone 07 schedules incremental catch-up of closed candles and reports freshness separately from completeness. Durable storage of every raw trade, feature jobs, models, the API, and the dashboard remain later work.
 
 ## 1. Problem
 
@@ -164,7 +164,9 @@ Quality contract now implemented for one bounded run:
 - Raw tick retention stays limited. Durable history is the 1-minute and 5-minute aggregates, plus the in-memory sample of 4096 trades. There is no raw-trade table.
 - A complete live observation is not overwritten by a disagreeing REST candle. The disagreement is a conflict.
 
-The recovery demonstration for this milestone is deterministic and does not depend on Coinbase being reachable. `tests/test_quality.py` drops the socket, returns the missing print from a REST fixture, and checks the open candle. The database write is run twice. The second identical write leaves one candle. A conflicting write rolls the quality note back with the candle. A live `marketwatch-quality` run is a separate check against the exchange and can finish with no hole when the socket stayed up.
+The recovery demonstration for Milestone 06 is deterministic and does not depend on Coinbase being reachable. `tests/test_quality.py` drops the socket, returns the missing print from a REST fixture, and checks the open candle. The database write is run twice. The second identical write leaves one candle. A conflicting write rolls the quality note back with the candle. A live `marketwatch-quality` run is a separate check against the exchange and can finish with no hole when the socket stayed up.
+
+Incremental catch-up, added in Milestone 07, uses the same candle identity and the same refusal to overwrite a conflicting row. A checkpoint records how far a product and granularity have been processed. It does not claim that every bucket contains a candle. Empty minutes and unresolved minutes stay quality notes. A successful job can still leave unresolved gaps, so operational health and data completeness are reported separately. The scheduler repeats the catch-up in one process. It does not start when the package is imported.
 
 Evaluation has separate layers because they measure different things:
 

@@ -8,6 +8,7 @@ number of times. Malformed payloads and other HTTP statuses are not retried.
 from __future__ import annotations
 
 import json
+import math
 import random
 import time
 from collections.abc import Callable
@@ -183,8 +184,14 @@ class CoinbaseRestClient:
 
             if response.status_code in _RETRYABLE_STATUS or 500 <= response.status_code <= 599:
                 if attempt >= self.max_retries:
+                    retry_after = _retry_after_seconds(response)
                     raise CoinbaseStatusError(
                         _status_message(response, product_id, attempts),
+                        retry_after=(
+                            min(retry_after, self.retry_after_cap_seconds)
+                            if retry_after is not None
+                            else None
+                        ),
                         status_code=response.status_code,
                     )
                 self._sleep(self._retry_delay(attempt, response))
@@ -248,7 +255,8 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
         return None
     text = header.strip()
     try:
-        return float(text)
+        seconds = float(text)
+        return seconds if math.isfinite(seconds) and seconds >= 0 else None
     except ValueError:
         pass
     try:

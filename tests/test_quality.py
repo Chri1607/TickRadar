@@ -17,7 +17,6 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
-from sqlalchemy.engine import make_url
 from websockets.exceptions import ConnectionClosed
 
 from marketwatch.aggregation.engine import TradeAggregator
@@ -51,8 +50,6 @@ from marketwatch.quality.report import QualityReport
 from marketwatch.quality.store import save_quality
 
 START = datetime(2026, 12, 13, 10, 0, tzinfo=UTC)
-ADMIN_URL = "postgresql://marketwatch:marketwatch@localhost:5432/postgres"
-QUALITY_DATABASE = "marketwatch_quality"
 
 
 def test_identical_duplicate_does_not_change_volume() -> None:
@@ -892,13 +889,8 @@ def _match(trade_id: int, price: str, size: str, time: str = "2026-12-13T10:00:1
 
 
 @pytest.fixture(scope="module")
-def quality_db() -> str:
-    _recreate_database(QUALITY_DATABASE)
-    url = (
-        make_url(ADMIN_URL)
-        .set(drivername="postgresql+psycopg", database=QUALITY_DATABASE)
-        .render_as_string(hide_password=False)
-    )
+def quality_db(new_database) -> str:
+    url = new_database()
     previous = os.environ.get("DATABASE_URL")
     os.environ["DATABASE_URL"] = url
     try:
@@ -909,20 +901,3 @@ def quality_db() -> str:
         else:
             os.environ["DATABASE_URL"] = previous
     return url
-
-
-def _recreate_database(name: str) -> None:
-    import psycopg
-
-    connection = psycopg.connect(ADMIN_URL, autocommit=True)
-    with connection:
-        connection.execute(
-            """
-            SELECT pg_terminate_backend(pid)
-            FROM pg_stat_activity
-            WHERE datname = %s AND pid <> pg_backend_pid()
-            """,
-            (name,),
-        )
-        connection.execute(f'DROP DATABASE IF EXISTS "{name}"')
-        connection.execute(f'CREATE DATABASE "{name}"')
