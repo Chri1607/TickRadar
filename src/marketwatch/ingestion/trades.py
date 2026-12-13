@@ -43,8 +43,10 @@ from marketwatch.ingestion.errors import (
 )
 
 PROVENANCE_LIVE = "live"
+PROVENANCE_RECOVERED = "recovered"
 TRADE_TYPES = frozenset({"match", "last_match"})
 _MAKER_SIDES = frozenset({"buy", "sell"})
+_TRADE_PROVENANCE = frozenset({PROVENANCE_LIVE, PROVENANCE_RECOVERED})
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,8 +56,9 @@ class Trade:
     ``exchange_time`` is the timestamp Coinbase put on the trade.
     ``received_at`` is when this process decoded the frame. Both are UTC.
     ``price`` and ``size`` are ``Decimal`` values taken from the exchange
-    text, not binary floats. ``provenance`` is ``live`` because the print
-    arrived on the WebSocket. A later REST repair would use a different label.
+    text, not binary floats. ``provenance`` is ``live`` for a WebSocket
+    print and ``recovered`` for a print read back from the REST trades
+    endpoint. The two are not interchangeable.
     """
 
     product_id: str
@@ -70,8 +73,8 @@ class Trade:
     provenance: str = PROVENANCE_LIVE
 
     def __post_init__(self) -> None:
-        if self.provenance != PROVENANCE_LIVE:
-            raise TradeValidationError("Live trades must use provenance 'live'.")
+        if self.provenance not in _TRADE_PROVENANCE:
+            raise TradeValidationError("Trade provenance must be 'live' or 'recovered'.")
         if not isinstance(self.side, str) or self.side not in _MAKER_SIDES:
             raise TradeValidationError("side must be the maker side, 'buy' or 'sell'.")
 
@@ -82,6 +85,19 @@ class IgnoredMessage:
 
     message_type: str
     role: str
+
+
+@dataclass(frozen=True, slots=True)
+class Heartbeat:
+    """One heartbeat. ``last_trade_id`` is the latest match the exchange has.
+
+    A heartbeat does not contain that trade. It can show that a trade id
+    exists even when this socket never received the match.
+    """
+
+    product_id: str
+    last_trade_id: int
+    sequence: int | None = None
 
 
 def build_subscribe_message(products: Sequence[str]) -> dict[str, Any]:
@@ -143,7 +159,56 @@ def parse_feed_message(
         return IgnoredMessage(message_type, "heartbeat")
     if message_type not in TRADE_TYPES:
         return IgnoredMessage(message_type, "unsupported")
-    return _parse_trade(payload, message_type, received, products)
+    return _parse_trade(payload, message_type, received, products, PROVENANCE_LIVE)
+
+
+def trade_from_rest(product_id: str, row: Any, *, received_at: datetime) -> Trade:
+    """Parse one public REST trade into a recovered :class:`Trade`.
+
+    The REST payload has no match sequence. ``sequence`` is set to
+    ``trade_id`` so the field stays a whole number. Aggregation does not
+    use it. ``provenance`` is ``recovered``.
+    """
+    if not isinstance(row, dict):
+        raise TradeValidationError("A REST trade must be a JSON object.")
+    payload = dict(row)
+    payload.setdefault("sequence", payload.get("trade_id"))
+    payload.setdefault("product_id", product_id)
+    return _parse_trade(
+        payload,
+        "match",
+        _require_utc(received_at, "received_at"),
+        None,
+        PROVENANCE_RECOVERED,
+    )
+
+
+def read_heartbeat(raw: str | bytes) -> Heartbeat | None:
+    """Return heartbeat metadata, or None when the frame is not a usable heartbeat.
+
+    A malformed heartbeat stays ignorable. It must not fail the socket.
+    ``last_trade_id`` is taken only when it is a whole number and
+    ``product_id`` is one of the supported products.
+    """
+    try:
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        payload = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("type") != "heartbeat":
+        return None
+    product_id = payload.get("product_id")
+    if not isinstance(product_id, str) or product_id not in SUPPORTED_PRODUCTS:
+        return None
+    trade_raw = payload.get("last_trade_id")
+    if isinstance(trade_raw, bool) or not isinstance(trade_raw, int) or trade_raw < 0:
+        return None
+    sequence = payload.get("sequence")
+    parsed_sequence = (
+        sequence if isinstance(sequence, int) and not isinstance(sequence, bool) else None
+    )
+    return Heartbeat(product_id, trade_raw, parsed_sequence)
 
 
 def _parse_trade(
@@ -151,6 +216,7 @@ def _parse_trade(
     message_type: str,
     received_at: datetime,
     products: Sequence[str] | None,
+    provenance: str,
 ) -> Trade:
     product_id = payload.get("product_id")
     if not isinstance(product_id, str):
@@ -177,6 +243,7 @@ def _parse_trade(
         side=str(side),
         sequence=_whole_number(payload["sequence"], "sequence"),
         message_type=message_type,
+        provenance=provenance,
     )
 
 

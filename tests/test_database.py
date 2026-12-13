@@ -62,15 +62,16 @@ def test_alembic_upgrade_and_downgrade_on_a_fresh_database() -> None:
     engine = create_db_engine(url)
     try:
         names = set(inspect(engine).get_table_names())
-        assert {"markets", "candles", "ingestion_jobs"} <= names
+        assert {"markets", "candles", "ingestion_jobs", "quality_gaps"} <= names
         _alembic(url, "downgrade", "base")
         remaining = set(inspect(engine).get_table_names())
         assert "markets" not in remaining
         assert "candles" not in remaining
         assert "ingestion_jobs" not in remaining
+        assert "quality_gaps" not in remaining
         _alembic(url, "upgrade", "head")
         restored = set(inspect(engine).get_table_names())
-        assert {"markets", "candles", "ingestion_jobs"} <= restored
+        assert {"markets", "candles", "ingestion_jobs", "quality_gaps"} <= restored
     finally:
         engine.dispose()
 
@@ -382,7 +383,10 @@ def db_session(postgres_url: str):
     factory = create_session_factory(engine)
     with factory() as session:
         session.execute(
-            text("TRUNCATE TABLE ingestion_jobs, candles, markets RESTART IDENTITY CASCADE")
+            text(
+                "TRUNCATE TABLE quality_gaps, ingestion_jobs, candles, markets "
+                "RESTART IDENTITY CASCADE"
+            )
         )
         session.commit()
         yield session

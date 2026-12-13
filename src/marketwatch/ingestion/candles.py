@@ -23,7 +23,9 @@ MAX_CANDLES_PER_REQUEST = 300
 PAGE_CANDLE_BUDGET = MAX_CANDLES_PER_REQUEST - 1
 
 
-CANDLE_PROVENANCE = frozenset({PROVENANCE_BACKFILL, "live"})
+PROVENANCE_LIVE = "live"
+PROVENANCE_RECOVERED = "recovered"
+CANDLE_PROVENANCE = frozenset({PROVENANCE_BACKFILL, PROVENANCE_LIVE, PROVENANCE_RECOVERED})
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,8 +34,9 @@ class Candle:
 
     ``timestamp`` is the bucket start in UTC. The bucket interval is
     ``[timestamp, timestamp + granularity)``. Prices and volume use
-    ``Decimal``. ``provenance`` is ``backfill`` for a Coinbase REST candle
-    and ``live`` for a candle built from the WebSocket trade stream.
+    ``Decimal``. ``provenance`` is ``backfill`` for a Coinbase REST candle,
+    ``live`` for a candle built only from WebSocket prints, and
+    ``recovered`` when recovered prints were folded into the bucket.
     """
 
     product_id: str
@@ -49,8 +52,8 @@ class Candle:
     def __post_init__(self) -> None:
         if self.provenance not in CANDLE_PROVENANCE:
             raise CandleValidationError(
-                "Candle provenance must be 'backfill' for REST history "
-                "or 'live' for trade aggregation."
+                "Candle provenance must be 'backfill' for REST history, "
+                "'live' for trade aggregation, or 'recovered' for a repaired bucket."
             )
 
     def to_record(self) -> dict[str, str | int]:

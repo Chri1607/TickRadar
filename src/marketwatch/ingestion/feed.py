@@ -53,11 +53,13 @@ from marketwatch.ingestion.errors import (
     TradeValidationError,
 )
 from marketwatch.ingestion.trades import (
+    Heartbeat,
     IgnoredMessage,
     Trade,
     build_subscribe_message,
     normalize_products,
     parse_feed_message,
+    read_heartbeat,
 )
 
 logger = logging.getLogger(__name__)
@@ -105,6 +107,7 @@ class FeedStats:
     session_started_at: datetime | None = None
     subscribed_at: datetime | None = None
     observation_ended_at: datetime | None = None
+    disconnected_at: datetime | None = None
     shutdown: str = "running"
 
 
@@ -125,6 +128,7 @@ class CoinbaseTradeFeed:
         clock: Clock | None = None,
         sleep: AsyncSleep | None = None,
         rng: random.Random | None = None,
+        on_heartbeat: Callable[[Heartbeat], None] | None = None,
     ) -> None:
         if isinstance(max_reconnects, bool) or not isinstance(max_reconnects, int):
             raise FeedConfigError("max_reconnects must be a whole number.")
@@ -145,6 +149,8 @@ class CoinbaseTradeFeed:
         self._clock = clock or _utc_now
         self._sleep = sleep or asyncio.sleep
         self._rng = rng or random.Random()
+        self.on_heartbeat = on_heartbeat
+        self.after_frame: Callable[[], Awaitable[None]] | None = None
         self.stats = FeedStats(products=self._products)
         self._last_trade_id: dict[str, int] = {}
 
@@ -263,10 +269,14 @@ class CoinbaseTradeFeed:
                         "No Coinbase message arrived before the liveness timeout."
                     ) from None
                 trade = self._interpret(raw)
+                if self.after_frame is not None:
+                    await self.after_frame()
                 if trade is not None:
                     yield trade
         finally:
-            self.stats.observation_ended_at = self._clock()
+            ended = self._clock()
+            self.stats.observation_ended_at = ended
+            self.stats.disconnected_at = ended
             if websocket is not None:
                 pending = sys.exception()
                 try:
@@ -315,6 +325,10 @@ class CoinbaseTradeFeed:
             return parsed
         if isinstance(parsed, IgnoredMessage):
             self.stats.ignored += 1
+            if parsed.role == "heartbeat" and self.on_heartbeat is not None:
+                beat = read_heartbeat(raw)
+                if beat is not None:
+                    self.on_heartbeat(beat)
             if parsed.role == "subscription" and not self.stats.subscribed:
                 self.stats.subscribed = True
                 self.stats.subscribed_at = self._clock()

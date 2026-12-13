@@ -49,8 +49,8 @@ series would reject it as late, the trade is not applied to the series
 that are still open. ``late`` counts those trades once.
 ``series_rejections`` counts how many series classified the trade as
 late. Emitted candles are not reopened. A repeated trade id inside an
-open bucket still counts again. Deduplication and REST repair belong
-to a later milestone.
+open bucket still counts again. Deduplication and REST repair live in
+``marketwatch.quality`` and are not applied by this engine.
 
 There is no second timer. A quiet bucket is emitted when the next trade
 arrives or when the run stops with the cutoff captured before the
@@ -186,6 +186,16 @@ class TradeAggregator:
         self.stats = AggregationStats()
         self._open: dict[tuple[str, int], _OpenBucket] = {}
         self._watermark: dict[tuple[str, int], datetime] = {}
+
+    def would_accept(self, trade: Trade) -> bool:
+        """Return whether ``trade`` would be applied to every granularity.
+
+        This does not change the open buckets. Recovery uses it so a print
+        for an already closed bucket is not forced into the late-trade path.
+        """
+        if trade.product_id not in self.products:
+            return False
+        return not any(self._is_late(trade, granularity) for granularity in self.granularities)
 
     def add(self, trade: Trade) -> tuple[CandleObservation, ...]:
         """Apply one validated trade, or reject it for every granularity.

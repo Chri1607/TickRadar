@@ -21,7 +21,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from marketwatch.database.errors import CandleConflictError, PersistenceError
-from marketwatch.database.models import CandleRow, IngestionJob, Market
+from marketwatch.database.models import CandleRow, IngestionJob, Market, QualityGap
 from marketwatch.ingestion.candles import Candle, require_product
 from marketwatch.ingestion.history import HistoricalCandles
 
@@ -185,6 +185,96 @@ def fail_ingestion_job(session: Session, job_id: int, error: str) -> IngestionJo
     job.completed_at = datetime.now(UTC)
     session.flush()
     return job
+
+
+def upsert_quality_gap(
+    session: Session,
+    product_id: str,
+    *,
+    kind: str,
+    status: str,
+    detected_at: datetime,
+    granularity: int | None = None,
+    bucket_time: datetime | None = None,
+    from_trade_id: int | None = None,
+    to_trade_id: int | None = None,
+    detail: str = "",
+    resolved_at: datetime | None = None,
+) -> QualityGap:
+    """Insert a quality note or update its status. The identity is not duplicated.
+
+    One process writes these notes. A unique index is not used, because
+    the nullable columns do not make a reliable key. ``from_trade_id``
+    cannot be greater than ``to_trade_id``.
+    """
+    if from_trade_id is not None and to_trade_id is not None and from_trade_id > to_trade_id:
+        raise PersistenceError("A trade-id gap cannot end before it starts.")
+    market = get_or_create_market(session, product_id)
+    existing = session.scalar(
+        _gap_lookup(
+            market.id,
+            kind=kind,
+            granularity=granularity,
+            bucket_time=bucket_time,
+            from_trade_id=from_trade_id,
+            to_trade_id=to_trade_id,
+        )
+    )
+    if existing is None:
+        row = QualityGap(
+            market_id=market.id,
+            kind=kind,
+            status=status,
+            granularity_seconds=granularity,
+            bucket_time=bucket_time,
+            from_trade_id=from_trade_id,
+            to_trade_id=to_trade_id,
+            detail=detail or None,
+            detected_at=detected_at,
+            resolved_at=resolved_at,
+        )
+        session.add(row)
+        session.flush()
+        return row
+    existing.status = status
+    existing.detail = detail or None
+    existing.resolved_at = resolved_at
+    session.flush()
+    return existing
+
+
+def list_quality_gaps(session: Session, product_id: str) -> list[QualityGap]:
+    """Return quality notes for one product, oldest id first."""
+    product = require_product(product_id)
+    return list(
+        session.scalars(
+            select(QualityGap)
+            .join(Market)
+            .where(Market.product_id == product)
+            .order_by(QualityGap.id.asc())
+        ).all()
+    )
+
+
+def _gap_lookup(
+    market_id: int,
+    *,
+    kind: str,
+    granularity: int | None,
+    bucket_time: datetime | None,
+    from_trade_id: int | None,
+    to_trade_id: int | None,
+):
+    statement = select(QualityGap).where(QualityGap.market_id == market_id, QualityGap.kind == kind)
+    if kind == "trade_id":
+        return statement.where(
+            QualityGap.from_trade_id == from_trade_id,
+            QualityGap.to_trade_id == to_trade_id,
+        )
+    return statement.where(
+        QualityGap.granularity_seconds == granularity,
+        QualityGap.bucket_time == bucket_time,
+    )
 
 
 def list_ingestion_jobs(session: Session, product_id: str) -> list[IngestionJob]:

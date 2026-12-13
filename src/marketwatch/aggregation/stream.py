@@ -15,7 +15,7 @@ import asyncio
 import math
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from datetime import datetime
 
@@ -26,6 +26,7 @@ from marketwatch.aggregation.engine import (
 )
 from marketwatch.ingestion.errors import FeedConfigError
 from marketwatch.ingestion.feed import CoinbaseTradeFeed
+from marketwatch.ingestion.trades import Trade
 
 
 async def aggregate_feed(
@@ -37,6 +38,9 @@ async def aggregate_feed(
     clock: Callable[[], datetime],
     on_candle: Callable[[CandleObservation], None] | None = None,
     retain: int | None = None,
+    accept_trade: Callable[[Trade], bool] | None = None,
+    on_reconnect: Callable[[], None] | None = None,
+    after_trade: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[AggregationStats, tuple[CandleObservation, ...]]:
     """Read the feed until a bound is reached, then close every open bucket.
 
@@ -68,11 +72,14 @@ async def aggregate_feed(
         async with aclosing(feed.trades(deadline=deadline, should_stop=should_stop)) as trades:
             try:
                 async for trade in trades:
-                    _sync_coverage(feed, aggregator, seen_reconnects)
+                    _sync_coverage(feed, aggregator, seen_reconnects, on_reconnect)
                     seen_reconnects = feed.stats.reconnects
                     now = clock()
                     aggregator.note_time(now)
-                    publish(aggregator.add(trade))
+                    if accept_trade is None or accept_trade(trade):
+                        publish(aggregator.add(trade))
+                    if after_trade is not None:
+                        await after_trade()
                     publish(aggregator.advance(now))
                     if should_stop():
                         break
@@ -84,7 +91,7 @@ async def aggregate_feed(
                     cutoff = feed.stats.observation_ended_at
                     if cutoff is None:
                         cutoff = clock()
-                    _sync_coverage(feed, aggregator, seen_reconnects)
+                    _sync_coverage(feed, aggregator, seen_reconnects, on_reconnect)
                     aggregator.note_time(cutoff)
                     publish(aggregator.advance(cutoff))
                     publish(aggregator.close(cutoff))
@@ -110,6 +117,7 @@ def _sync_coverage(
     feed: CoinbaseTradeFeed,
     aggregator: TradeAggregator,
     seen_reconnects: int,
+    on_reconnect: Callable[[], None] | None = None,
 ) -> None:
     """Copy the socket session into the aggregator before applying trades.
 
@@ -119,6 +127,8 @@ def _sync_coverage(
     """
     if feed.stats.reconnects != seen_reconnects:
         aggregator.note_gap()
+        if on_reconnect is not None:
+            on_reconnect()
     if feed.stats.session_started_at is not None:
         aggregator.note_session(feed.stats.session_started_at, feed.stats.subscribed_at)
 

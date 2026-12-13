@@ -1,10 +1,10 @@
 # Product specification
 
-Status: product contract for the full platform. Milestone 02 implements historical REST candle backfill. Milestone 03 stores those validated candles in PostgreSQL. Milestone 04 streams live trades over WebSocket and does not store them. Milestone 05 aggregates those trades into 1-minute and 5-minute candles in memory and does not store the candles. Models, the API, and the dashboard described below are not implemented yet.
+Status: product contract for the full platform. Milestone 02 implements historical REST candle backfill. Milestone 03 stores those validated candles in PostgreSQL. Milestone 04 streams live trades over WebSocket and does not store them. Milestone 05 aggregates those trades into 1-minute and 5-minute candles in memory and does not store the candles. Milestone 06 deduplicates trades, records gaps, and can repair a bounded hole from REST. Models, the API, and the dashboard described below are not implemented yet.
 
 Source: `Market_Surveillance_ML_Master_Blueprint_2026 (1).pdf` (9 December 2026, v2.0). Where this repository's 18-milestone plan and the blueprint's original 30 milestones differ, the 18-milestone plan decides what is built now. The blueprint remains the source for the product, the data, and the engineering constraints.
 
-The blueprint's original Milestone 01 asked only for this specification. The reorganized Milestone 01 created the Python repository. Milestone 02 downloads Coinbase historical candles. Milestone 03 persists them in PostgreSQL. Milestone 04 collects live trades. Milestone 05 builds live candles from those trades and keeps them in memory. Raw-trade storage, gap repair, models, the API, and the dashboard remain later work.
+The blueprint's original Milestone 01 asked only for this specification. The reorganized Milestone 01 created the Python repository. Milestone 02 downloads Coinbase historical candles. Milestone 03 persists them in PostgreSQL. Milestone 04 collects live trades. Milestone 05 builds live candles from those trades and keeps them in memory. Milestone 06 repairs a bounded hole and can persist the reconciled candle. Durable storage of every raw trade, scheduled jobs, models, the API, and the dashboard remain later work.
 
 ## 1. Problem
 
@@ -119,7 +119,7 @@ Live data and historical data answer different questions and must stay labeled.
 
 **Live path.** A dedicated collector subscribes to Coinbase WebSocket channels while it is running. The ticker channel supplies price context and is not a fixed-interval clock. The heartbeat channel exposes freshness and sequence information so gaps can be noticed. The matches channel supplies trade prints that are aggregated into candles. Heartbeats do not repair gaps. Match messages can be lost, so the live path needs validation and recovery.
 
-**Historical path.** The REST candle endpoint bootstraps history and backfills closed periods, at most 300 candles per request. The REST trades endpoint is the planned tool for fetching specific missing trades after a gap, subject to rate limits.
+**Historical path.** The REST candle endpoint bootstraps history and backfills closed periods, at most 300 candles per request. The REST trades endpoint returns the latest prints, newest first, and is used to fold a recent missing print into a bucket that is still open. It is not a full archive. A candle download cannot be turned back into the missing prints.
 
 Honesty rule from the blueprint: live data exists only while the collector is connected. Closing the laptop, or stopping the EC2 process, stops collection. History rebuilt through REST is marked `backfilled`. It is not presented as a live capture. Later storage also distinguishes estimated values and synthetic fixtures from both live and backfilled observations.
 
@@ -151,16 +151,20 @@ Cross-asset features are limited to BTC-USD and ETH-USD aligned on availability.
 
 Data-quality failures should be visible. A smooth chart built from invented bars is worse than a chart with a gap.
 
-Planned quality contract:
+Quality contract now implemented for one bounded run:
 
-- Upserts are idempotent. Importing the same product interval twice does not create a second candle.
+- Upserts are idempotent. Importing the same product interval twice does not create a second candle. A different payload for the same candle identity is rejected, and the earlier row stays.
 - Timestamps are UTC. Candle intervals are half-open. The product id is always stored.
 - Prices and volumes are numeric. Volume is not negative. OHLC values are internally consistent.
-- WebSocket gaps and out-of-order sequences are marked. Recovery runs only after comparison with the REST source, and the recovered interval keeps that provenance.
-- Live observations, REST backfill, estimated values, and synthetic fixtures are stored as different kinds of data.
-- Raw tick retention stays limited. Durable history is the 1-minute and 5-minute aggregates, plus a bounded raw sample.
+- A trade's identity is the product and the exchange trade id. An identical repeat is dropped. A conflicting payload is not applied. An unseen trade can arrive out of order and is still accepted while it remains in the 4096-trade sample.
+- A `trade_id` hole is suspected until a heartbeat's `last_trade_id` passes it, or until a reconnect makes the next hole confirmed. A `sequence` jump is not a missing trade.
+- A covered minute with no trades is empty. It is not filled with a zero-volume candle.
+- Recovery uses recent REST trades only while the bucket is still open, and REST candles for a closed incomplete bucket. If neither source can fill the hole, the interval is stored as unresolved. Nothing is interpolated.
+- Live observations, recovered prints, and REST backfill are different provenance values. Estimated and synthetic values remain allowed by the database check and are not produced by this pipeline.
+- Raw tick retention stays limited. Durable history is the 1-minute and 5-minute aggregates, plus the in-memory sample of 4096 trades. There is no raw-trade table.
+- A complete live observation is not overwritten by a disagreeing REST candle. The disagreement is a conflict.
 
-The critical recovery demonstration, planned for the pipeline milestones, is: stop the collector, start it again, synchronize recent history, and run the job twice. Each product and minute still has one candle. A missing interval is either recovered with an explicit origin or recorded as missing.
+The recovery demonstration for this milestone is deterministic and does not depend on Coinbase being reachable. `tests/test_quality.py` drops the socket, returns the missing print from a REST fixture, and checks the open candle. The database write is run twice. The second identical write leaves one candle. A conflicting write rolls the quality note back with the candle. A live `marketwatch-quality` run is a separate check against the exchange and can finish with no hole when the socket stayed up.
 
 Evaluation has separate layers because they measure different things:
 

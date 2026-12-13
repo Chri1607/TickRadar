@@ -22,6 +22,7 @@ dependencies = [
 marketwatch-history = "marketwatch.ingestion.cli:main"
 marketwatch-live = "marketwatch.ingestion.live:main"
 marketwatch-aggregate = "marketwatch.aggregation.cli:main"
+marketwatch-quality = "marketwatch.quality.cli:main"
 
 [dependency-groups]
 dev = [

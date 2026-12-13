@@ -11,6 +11,7 @@ import json
 import random
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
@@ -29,6 +30,7 @@ from marketwatch.ingestion.errors import (
     CoinbasePayloadError,
     CoinbaseStatusError,
 )
+from marketwatch.ingestion.trades import Trade, trade_from_rest
 
 DEFAULT_BASE_URL = "https://api.exchange.coinbase.com"
 DEFAULT_TIMEOUT = httpx.Timeout(connect=5.0, read=15.0, write=10.0, pool=5.0)
@@ -37,6 +39,17 @@ DEFAULT_BACKOFF_SECONDS = 0.5
 DEFAULT_BACKOFF_CAP_SECONDS = 8.0
 DEFAULT_RETRY_AFTER_CAP_SECONDS = 30.0
 _RETRYABLE_STATUS = frozenset({408, 429})
+
+
+@dataclass(frozen=True, slots=True)
+class TradePage:
+    """One page of public REST trades and the cursors for the next page."""
+
+    trades: tuple[Trade, ...]
+    before_cursor: str | None
+    after_cursor: str | None
+
+
 _USER_AGENT = "marketwatch/0.0.1 (historical-candles)"
 
 
@@ -102,9 +115,59 @@ class CoinbaseRestClient:
             "start": str(unix_seconds(start_utc)),
             "end": str(unix_seconds(end_utc)),
         }
-        return self._get_json_array(path, params, product)
+        return self._get_json_array(path, params, product, "candles")
 
-    def _get_json_array(self, path: str, params: dict[str, str], product_id: str) -> list[Any]:
+    def fetch_trade_page(
+        self,
+        product_id: str,
+        *,
+        after: str | None = None,
+        before: str | None = None,
+        limit: int = 100,
+    ) -> TradePage:
+        """Return one page of recent public trades, newest first.
+
+        Coinbase documents this as the latest trades, not a full archive.
+        ``after`` is the ``CB-AFTER`` cursor and asks for the older page.
+        ``before`` asks for the newer page. ``limit`` is at most 1000.
+        Each parsed row uses provenance ``recovered``.
+        """
+        product = require_product(product_id)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("limit must be a whole number from 1 to 1000.")
+        if after is not None and before is not None:
+            raise ValueError("Pass after or before, not both.")
+        params = {"limit": str(limit)}
+        if after is not None:
+            params["after"] = after
+        if before is not None:
+            params["before"] = before
+        response = self._request(f"/products/{product}/trades", params, product, "trades")
+        payload = _decode_page(response, "trade")
+        received = datetime.now(UTC)
+        trades = tuple(trade_from_rest(product, row, received_at=received) for row in payload)
+        return TradePage(
+            trades=trades,
+            before_cursor=response.headers.get("CB-BEFORE"),
+            after_cursor=response.headers.get("CB-AFTER"),
+        )
+
+    def _get_json_array(
+        self,
+        path: str,
+        params: dict[str, str],
+        product_id: str,
+        label: str,
+    ) -> list[Any]:
+        return _decode_page(self._request(path, params, product_id, label), "candle")
+
+    def _request(
+        self,
+        path: str,
+        params: dict[str, str],
+        product_id: str,
+        label: str,
+    ) -> httpx.Response:
         attempts = self.max_retries + 1
         for attempt in range(attempts):
             try:
@@ -112,7 +175,7 @@ class CoinbaseRestClient:
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 if attempt >= self.max_retries:
                     raise CoinbaseConnectionError(
-                        f"Coinbase candles request for {product_id} failed after "
+                        f"Coinbase {label} request for {product_id} failed after "
                         f"{attempts} attempts: {exc}"
                     ) from exc
                 self._sleep(self._backoff_delay(attempt))
@@ -132,7 +195,7 @@ class CoinbaseRestClient:
                     _status_message(response, product_id, attempt + 1),
                     status_code=response.status_code,
                 )
-            return _decode_page(response)
+            return response
         raise AssertionError("retry loop exited without a result")
 
     def _retry_delay(self, attempt: int, response: httpx.Response) -> float:
@@ -151,15 +214,15 @@ def _default_sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
-def _decode_page(response: httpx.Response) -> list[Any]:
-    """Decode one candle page.
+def _decode_page(response: httpx.Response, label: str) -> list[Any]:
+    """Decode one JSON array page.
 
     A JSON array, including ``[]``, is a page. An empty body or JSON ``null``
     is a malformed response: treating it as an empty page would hide a
     transport or server failure as missing market data.
     """
     if not response.content or not response.text.strip():
-        raise CoinbasePayloadError("Coinbase returned an empty candle page body.")
+        raise CoinbasePayloadError(f"Coinbase returned an empty {label} page body.")
     try:
         payload = json.loads(
             response.text,
@@ -167,11 +230,11 @@ def _decode_page(response: httpx.Response) -> list[Any]:
             parse_constant=_reject_non_finite,
         )
     except json.JSONDecodeError as exc:
-        raise CoinbasePayloadError("Coinbase returned invalid JSON for a candle page.") from exc
+        raise CoinbasePayloadError(f"Coinbase returned invalid JSON for a {label} page.") from exc
     if payload is None:
-        raise CoinbasePayloadError("Coinbase returned JSON null instead of a candle array.")
+        raise CoinbasePayloadError(f"Coinbase returned JSON null instead of a {label} array.")
     if not isinstance(payload, list):
-        raise CoinbasePayloadError("Coinbase candle payload must be a JSON array.")
+        raise CoinbasePayloadError(f"Coinbase {label} payload must be a JSON array.")
     return payload
 
 

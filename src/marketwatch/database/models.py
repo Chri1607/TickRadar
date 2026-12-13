@@ -42,6 +42,7 @@ class Market(Base):
 
     candles: Mapped[list[CandleRow]] = relationship(back_populates="market")
     jobs: Mapped[list[IngestionJob]] = relationship(back_populates="market")
+    quality_gaps: Mapped[list[QualityGap]] = relationship(back_populates="market")
 
     __table_args__ = (UniqueConstraint("product_id", name="uq_markets_product_id"),)
 
@@ -92,7 +93,7 @@ class CandleRow(Base):
             name="ck_candles_ohlc",
         ),
         CheckConstraint(
-            "provenance IN ('backfill', 'live', 'estimated', 'synthetic')",
+            "provenance IN ('backfill', 'live', 'estimated', 'synthetic', 'recovered')",
             name="ck_candles_provenance",
         ),
     )
@@ -133,4 +134,42 @@ class IngestionJob(Base):
             name="ck_ingestion_jobs_counts",
         ),
         Index("ix_ingestion_jobs_market_started", "market_id", "started_at"),
+    )
+
+
+class QualityGap(Base):
+    """One trade-id range or one candle bucket that needed a quality note.
+
+    Plain complete live candles stay in ``candles`` and do not get a row
+    here. Empty, conflicting, and unresolved buckets do.
+    """
+
+    __tablename__ = "quality_gaps"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    market_id: Mapped[int] = mapped_column(ForeignKey("markets.id"), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    granularity_seconds: Mapped[int | None] = mapped_column(Integer)
+    bucket_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    from_trade_id: Mapped[int | None] = mapped_column(BigInteger)
+    to_trade_id: Mapped[int | None] = mapped_column(BigInteger)
+    detail: Mapped[str | None] = mapped_column(Text)
+    detected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    market: Mapped[Market] = relationship(back_populates="quality_gaps")
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('trade_id', 'candle')", name="ck_quality_gaps_kind"),
+        CheckConstraint(
+            "status IN ('suspected', 'confirmed', 'resolved', 'unresolved', "
+            "'empty', 'conflict', 'partial')",
+            name="ck_quality_gaps_status",
+        ),
+        CheckConstraint(
+            "from_trade_id IS NULL OR to_trade_id IS NULL OR from_trade_id <= to_trade_id",
+            name="ck_quality_gaps_trade_bounds",
+        ),
+        Index("ix_quality_gaps_market_kind", "market_id", "kind"),
     )

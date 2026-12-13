@@ -74,25 +74,26 @@ flowchart LR
   api --> db
 ```
 
-That diagram is the target system. The running slice is a manual REST download, an optional PostgreSQL write, a local JSON snapshot, a live WebSocket trade stream, and an in-memory aggregation of those trades into 1-minute and 5-minute candles. Live candles are not stored. Feature jobs, FastAPI, and Streamlit are not running. Details are in [docs/architecture.md](docs/architecture.md).
+That diagram is the target system. The running slice is a manual REST download, an optional PostgreSQL write, a local JSON snapshot, a live WebSocket trade stream, in-memory aggregation into 1-minute and 5-minute candles, and one bounded quality pass that can repair a hole from REST. Feature jobs, FastAPI, and Streamlit are not running. Details are in [docs/architecture.md](docs/architecture.md).
 
 ## Current implementation status
 
-Milestone 05 — streaming OHLCV aggregation — is the latest implemented slice.
+Milestone 06 — data quality and recovery — is the latest implemented slice.
 
 Implemented:
 
 - The `marketwatch` package layout, lockfile, pytest, and Ruff.
 - The product specification and the architecture description.
-- A public REST client for `GET /products/{product_id}/candles`.
+- A public REST client for `GET /products/{product_id}/candles` and the recent-trades route.
 - Validation, pagination, deduplication, and local backfill snapshots for BTC-USD and ETH-USD at 60-second and 300-second granularity.
-- PostgreSQL storage for markets, historical candles, and ingestion jobs, including Alembic migrations.
+- PostgreSQL storage for markets, candles, ingestion jobs, and quality notes, including Alembic migrations.
 - A public WebSocket collector for individual BTC-USD and ETH-USD trades, with bounded reconnects.
 - An in-memory aggregator that folds those trades into 60-second and 300-second candles.
+- A bounded quality pass: trade identity, gap notes, one REST repair, reconciliation, and an optional database write.
 
 Not implemented, and not claimed as working:
 
-- Persistence of live candles, raw-trade storage, and gap repair from REST.
+- A durable raw-trade table. Recent prints stay in a bounded in-memory sample.
 - Continuous ingestion jobs, features, scores, and regimes.
 - Feature engineering, statistical models, Isolation Forest, Gaussian mixtures, and MLflow.
 - FastAPI endpoints and the Streamlit dashboard.
@@ -218,7 +219,7 @@ ORDER BY id;
 
 The schema is `markets`, `candles`, and `ingestion_jobs`. Candle identity is unique on market, granularity, and bucket timestamp. Prices and volume are PostgreSQL `NUMERIC`. Timestamps are `timestamptz`.
 
-`uv run pytest` includes those database tests. They need the Compose database on `localhost:5432` and create `marketwatch_test` and `marketwatch_migration` themselves. They do not call Coinbase.
+`uv run pytest` includes those database tests. They need the Compose database on `localhost:5432` and create `marketwatch_test`, `marketwatch_migration`, and `marketwatch_quality` themselves. They do not call Coinbase.
 
 ## Live trades
 
@@ -262,7 +263,7 @@ A candle is `final` only when one subscribed socket session covered that bucket 
 
 The local clock can close a minute before a delayed exchange event for that minute arrives. The event is then late for every granularity, and nothing is fetched to repair it. The same clock moves the watermark for idle products, so an old first trade cannot open a candle for an interval that has already ended. The current interval stays eligible. Quiet buckets are emitted when the next trade arrives, or when the run stops. The stop time is taken before the socket close, so a slow close handshake cannot turn an open bucket into a final candle. Closing the socket after `--duration` can still take up to 5 seconds. That wait is not part of the observation window.
 
-The command does not keep every emitted candle. `on_candle` receives each one, and the returned history is empty unless a caller asks to retain a fixed number of the most recent observations. The CLI only prints them.
+The command does not keep every emitted candle. `on_candle` receives each one, and the returned history is empty unless a caller asks to retain a fixed number of the most recent observations. The CLI only prints them. `marketwatch-aggregate` does not deduplicate trades and does not call REST to fill a hole. That work is `marketwatch-quality`.
 
 ```powershell
 uv run marketwatch-aggregate --product BTC-USD --product ETH-USD --granularity 60 --granularity 300 --duration 150
@@ -278,6 +279,66 @@ uv run marketwatch-live --product BTC-USD --max-events 5
 
 The same entry point is `uv run python -m marketwatch.ingestion.live`. Omit both limits to run until Ctrl+C. The summary prints the products, whether the subscription was confirmed, trade count, ignored frames, rejected frames, reconnects, trade-id gaps, and shutdown status. Up to three example trades are printed. Normal execution does not log every trade.
 
+## Data quality and recovery
+
+`marketwatch-quality` uses the same public WebSocket feed as `marketwatch-aggregate`. It adds a deduplicator, a gap tracker, and one repair pass. It does not start a second socket and it does not schedule a later job. Reconnects stay inside `CoinbaseTradeFeed`.
+
+A trade's identity is `(product_id, trade_id)`. The deduplicator remembers at most 4096 trades. An identical repeat is dropped, so it does not add volume or a trade count. The same identity with a different price, size, time, or side is a conflict and is not applied. A high-water mark is not the deduplicator: a print this process has not seen can arrive after a newer id. When the map is full, the oldest identity is forgotten. A later repeat of that forgotten identity can be accepted again. Those 4096 trades are the bounded raw sample. They are not written to a trades table.
+
+A forward jump in `trade_id` is only a suspected hole. A heartbeat whose `last_trade_id` has reached the missing id confirms it, and a heartbeat ahead of the last seen trade opens that trailing range. Confirmation means the exchange assigned the ids. It does not mean the prints are permanently lost. The first heartbeat before any trade is a baseline, not a gap. A reconnect arms each product separately, so a BTC trade cannot clear ETH's arm. The interruption time is the session end, not the time of the next trade. A jump in the match `sequence` is not a missing trade. Recovering one id shrinks or splits the range. The other ids stay open, and the original span is kept on each piece. At most 32 active ranges are tracked. A covered minute with no open hole is empty. A suspected, confirmed, or unresolved hole keeps the bucket from being classified complete. `final` still means one subscribed session watched the bucket from its start through its end.
+
+Recovery has two sources, and they are not interchangeable:
+
+- `GET /products/{product_id}/trades` returns the latest prints, newest first. `CB-AFTER` walks toward older pages. Each call stops at 3 pages of 100, and the whole run stops at 6 trade pages. A print is folded into a candle only while that bucket is still open. The same ids are not requested again. This route is not a historical archive.
+- `GET /products/{product_id}/candles` can replace a closed incomplete bucket. Those rows stay `backfill`. They do not reconstruct the missing prints, and they do not mark the trade-id range recovered. The run stops at 4 candle requests.
+
+REST runs in a worker thread so the event loop stays responsive. A failed request is recorded on the report and does not fail the socket. Cancelling the wait does not cancel the HTTP call already running in that thread.
+
+A closed bucket is rebuilt only when the id before the first print is known and falls in an earlier bucket, the ids inside the bucket are contiguous, and the next id falls in a later bucket or the heartbeat says no later id exists. A missing edge, an internal hole, a conflicting duplicate, or an evicted neighbor leaves the rebuild undone. The REST candle or an unresolved note is used instead. A recovered print that was not applied does not change the candle's provenance. Applied recovered provenance is kept even after the deduplicator forgets that print.
+
+When a live candle, a recovered candle, and a REST candle overlap, the rule is:
+
+1. A complete live observation with no confirmed hole is kept. A different REST candle is a conflict and is not written over it.
+2. A recovered candle is kept only when the print evidence above is complete. A different REST candle is a conflict.
+3. A partial, interrupted, incomplete, or missing bucket is replaced by the REST candle. The partial live candle is not stored as complete history.
+4. Anything left is unresolved.
+
+`--persist` writes that decision in one transaction. Identical candles, including provenance, are a no-op. The same OHLC with a different provenance is a conflict. The stored row stays. `CandleConflictError` rolls the batch back, and a following transaction stores a conflict note so the failure remains visible. The JSON report includes the decisions either way. One writer is assumed. `quality_gaps` rejects a trade-id note whose end is before its start. Run `uv run alembic upgrade head` before the first persist. Revision `0002_quality` adds `recovered` and `quality_gaps`. Revision `0003_quality_bounds` adds the range check. Downgrade of `0002_quality` refuses to run while a `recovered` candle exists. `--max-events` or `--duration` is required.
+
+```powershell
+uv run marketwatch-quality --product BTC-USD --granularity 60 --max-events 5
+uv run marketwatch-quality --product BTC-USD --product ETH-USD --granularity 60 --granularity 300 --duration 150
+uv run marketwatch-quality --product BTC-USD --granularity 60 --duration 60 --no-recover
+uv run marketwatch-quality --product BTC-USD --granularity 60 --duration 60 --persist --report data/quality-report.json
+```
+
+`--max-events` or `--duration` is required by the feed. `--recover` is the default. `--no-recover` only reports holes. `--report` writes the JSON summary beside the printed counters. The simulated disconnect is not a CLI flag. It is `tests/test_quality.py`: a scripted socket drops one trade id, the REST fixture returns that print, and the open candle volume includes it. The same file runs the database write twice and checks that a conflicting second write rolls back.
+
+The printed counters mean:
+
+| Counter | Meaning |
+| --- | --- |
+| Received | Valid trade frames, including duplicates |
+| Accepted | Live frames the deduplicator accepted |
+| Applied | Accepted live frames that were folded into a candle |
+| Late trades | Accepted live frames whose bucket was already closed |
+| Recovered trades | Recovered prints that were actually applied |
+| Closed recovered | Recovered prints that were not applied because the bucket was closed |
+| Rejected | Frames the parser refused |
+| Duplicates | Same product and trade id, same price, size, time, and side |
+| Trade conflicts | Same identity with a different payload |
+| Candle conflicts | A kept candle and a REST candle that disagree |
+| Trade-id gaps | Confirmed or unresolved id ranges, not sequence jumps and not the count of missing ids |
+| Resolved trade-id gaps | Ranges whose ids were all accounted for. A REST candle does not increment this |
+| Suspected gaps | Ranges a later heartbeat or reconnect has not confirmed |
+| Missing intervals | Partial, incomplete, interrupted, or missing buckets |
+| Empty intervals | A covered minute with no open hole. Not a gap |
+| Recovery attempts | Trade pages plus candle requests, inside the run budget |
+| Recovered intervals | Buckets rebuilt from proven prints |
+| Repaired intervals | Buckets replaced by a REST candle |
+| Unresolved intervals | Candle decisions left open, plus trade-id ranges that stayed unresolved |
+| Final / partial | Aggregator observation windows. Final is not lossless delivery |
+
 ## Linting and tests
 
 ```powershell
@@ -291,9 +352,9 @@ uv run pytest
 ## Scope limitations
 
 - The product watches public BTC-USD and ETH-USD data. It is not a general market terminal.
-- Live trades exist only while the collector is connected. A disconnect can drop prints, and those prints are not backfilled in this milestone.
-- A live candle is `final` only for a bucket one subscribed session watched from its start through its end. That is an observation window, not a lossless exchange capture. A partial candle is not stored. A late trade is dropped from every requested granularity, and the local clock can close a bucket before a delayed print arrives.
-- REST history is labeled `backfill`. Live aggregates are labeled `live`.
+- Live trades exist only while the collector is connected. `marketwatch-quality` can fold a recent missing print into a still-open bucket, or replace a closed incomplete bucket with a REST candle. Prints older than the REST page cap stay unresolved. `marketwatch-live` and `marketwatch-aggregate` do not do that repair.
+- A live candle is `final` only for a bucket one subscribed session watched from its start through its end. That is an observation window, not a lossless exchange capture. A confirmed trade-id hole makes the bucket incomplete even when the socket stayed up. A partial candle is not stored as complete history. A late trade is dropped from every requested granularity, and the local clock can close a bucket before a delayed print arrives.
+- REST history is labeled `backfill`. Live aggregates are labeled `live`. A candle rebuilt from recovered prints is labeled `recovered`. The in-memory deduplicator keeps 4096 trades. There is no raw-trade table.
 - Anomaly scores will not be evidence of fraud or of a future crash.
 - There is no trading execution, brokerage login, agent, or retrieval workflow in this project.
 - Nothing in this repository deploys to AWS or spends cloud budget.

@@ -1,6 +1,6 @@
 # Architecture
 
-Status: target design for the platform. Milestones 02 and 03 implement historical Coinbase REST candles, JSON snapshots, and PostgreSQL. Milestone 04 adds the live trade WebSocket. Milestone 05 aggregates those trades into 1-minute and 5-minute candles in memory. Models, the API, and the dashboard are still planned.
+Status: target design for the platform. Milestones 02 and 03 implement historical Coinbase REST candles, JSON snapshots, and PostgreSQL. Milestone 04 adds the live trade WebSocket. Milestone 05 aggregates those trades into 1-minute and 5-minute candles in memory. Milestone 06 deduplicates trades, records gaps, and repairs a bounded hole from REST. Models, the API, and the dashboard are still planned.
 
 ## Implemented now and later
 
@@ -8,9 +8,10 @@ The package layout comes from Milestone 01. Milestone 02 fills the historical RE
 
 | Component | Package | Implemented now | Later responsibility |
 | --- | --- | --- | --- |
-| Ingestion | `marketwatch.ingestion` | Historical REST candles and a live matches/heartbeat WebSocket | REST gap repair |
-| Aggregation | `marketwatch.aggregation` | 60-second and 300-second candles from validated trades, in memory | Persistence of final live candles |
-| Database | `marketwatch.database` | Markets, historical candles, ingestion jobs, Alembic | Raw trades, features, scores, regimes |
+| Ingestion | `marketwatch.ingestion` | Historical REST candles, recent REST trades, and a live matches/heartbeat WebSocket | Scheduled sync |
+| Aggregation | `marketwatch.aggregation` | 60-second and 300-second candles from validated trades, in memory | Feature inputs |
+| Quality | `marketwatch.quality` | Dedup, gap notes, one bounded REST repair, reconciliation, optional persist | Scheduled jobs and monitoring |
+| Database | `marketwatch.database` | Markets, candles, ingestion jobs, quality notes, Alembic | Features, scores, regimes |
 | Features | `marketwatch.features` | Package boundary only | Causal returns, volume, volatility, cross-asset |
 | Models | `marketwatch.models` | Package boundary only | Baseline rules, Isolation Forest, GMM |
 | Evaluation | `marketwatch.evaluation` | Package boundary only | Temporal splits, scorecards, MLflow records |
@@ -21,7 +22,7 @@ The package layout comes from Milestone 01. Milestone 02 fills the historical RE
 | This document | `docs/architecture.md` | Written | Updated when a boundary becomes real |
 | Toolchain | `pyproject.toml`, `uv.lock` | pytest, Ruff, and `httpx` | Further libraries added when code imports them |
 
-Model code, the HTTP API, and the dashboard are not implemented. PostgreSQL stores historical candles only. Live trades and the candles built from them stay in memory for the life of the collector process.
+Model code, the HTTP API, and the dashboard are not implemented. PostgreSQL stores historical candles, reconciled quality candles, and quality notes. `marketwatch-live` and `marketwatch-aggregate` still keep their candles in memory. `marketwatch-quality --persist` is the command that writes a reconciled candle. There is no raw-trade table.
 
 ## Implemented historical REST path
 
@@ -58,7 +59,7 @@ marketwatch-live
   -> stop at --max-events, --duration, Ctrl+C, or the reconnect bound
 ```
 
-A `Trade` is one print. It is not written into `candles`. `provenance` is `live`. REST candles stay `backfill`. The feed can miss prints while it is disconnected, and it does not call the REST trades route to fill them. That repair is later pipeline work.
+A `Trade` is one print. `marketwatch-live` does not write it into `candles`. `provenance` is `live`. REST candles stay `backfill`. The feed can miss prints while it is disconnected. Repair is a separate command, described below. The live collector itself still does not call REST.
 
 The duration deadline bounds the handshake, the subscribe send, each read, and the reconnect wait. Reaching it finishes the collection. A connect or liveness timeout that still has duration left is retried. Closing the socket afterwards can take up to 5 seconds and is not included in the duration. Both the outer trade iterator and the session iterator are closed with `contextlib.aclosing` before `collect_trades` returns, including when the caller breaks, cancels, or the session raises.
 
@@ -90,7 +91,71 @@ marketwatch-aggregate
   -> print the closed candle and the run summary
 ```
 
-A trade is accepted for every requested granularity or for none, so a 5-minute candle matches the 1-minute candles built from accepted trades. Missing minutes stay missing. The open bucket keeps running totals, not the trade list. `note_time(now)` moves the watermark for every configured product and granularity, including series with no open bucket. The bucket that contains `now` stays eligible. `advance(now)` then emits buckets whose end has been reached. Shutdown samples the clock once, before the socket close, and calls `close(now)`. A slow close cannot move that cutoff. Between trades, a quiet bucket waits for the next trade or for shutdown. There is no second timer task. The local clock can finalize a bucket before a delayed exchange event arrives; that event is late and is not repaired. PostgreSQL is not called. A later milestone can persist observations whose status is `final` and leave `partial` ones out. `final` is an uninterrupted observation window, not a promise of lossless exchange data.
+A trade is accepted for every requested granularity or for none, so a 5-minute candle matches the 1-minute candles built from accepted trades. Missing minutes stay missing. The open bucket keeps running totals, not the trade list. `note_time(now)` moves the watermark for every configured product and granularity, including series with no open bucket. The bucket that contains `now` stays eligible. `advance(now)` then emits buckets whose end has been reached. Shutdown samples the clock once, before the socket close, and calls `close(now)`. A slow close cannot move that cutoff. Between trades, a quiet bucket waits for the next trade or for shutdown. There is no second timer task. The local clock can finalize a bucket before a delayed exchange event arrives; that event is late and is not repaired by this command. `marketwatch-aggregate` does not call PostgreSQL. `final` is an uninterrupted observation window, not a promise of lossless exchange data.
+
+`aggregate_feed` accepts two hooks used by the quality pass. `accept_trade` can refuse a duplicate before `add`. The clock still advances. `on_reconnect` runs after the feed records the gap and before the new session's coverage starts. `would_accept` tells a caller whether an open bucket can still take a print, without mutating the engine. A recovered print for a closed bucket is not pushed through the late path.
+
+## Implemented quality and recovery path
+
+`marketwatch.quality` imports ingestion, aggregation, and the database. The database package does not import quality. Networking stays in the REST client and `CoinbaseTradeFeed`. The aggregator does not know about REST. Recovery decisions stay in `quality`.
+
+```text
+marketwatch-quality
+  -> CoinbaseTradeFeed (existing reconnect lifecycle)
+  -> accept_trade
+       TradeDeduper: (product_id, trade_id), capacity 4096
+       identical payload -> drop
+       different payload -> conflict, drop
+       unseen, including out of order -> keep
+  -> GapTracker
+       trade_id jump > 1 -> suspected
+       heartbeat last_trade_id >= gap end -> confirmed
+       reconnect -> next jump confirmed immediately
+       sequence jump -> ignored
+  -> TradeAggregator
+  -> while a confirmed hole's bucket is still open:
+       GET /products/{id}/trades, newest first, CB-AFTER, max 3 pages
+       fold accepted prints, provenance recovered
+  -> after the observation cutoff:
+       classify each elapsed bucket
+       rebuild a closed bucket only with a proven leading id, contiguous ids, and a proven trailing id
+       otherwise GET /products/{id}/candles for repairable buckets
+       reconcile
+       optional one-transaction persist
+```
+
+Classification:
+
+| Kind | Meaning |
+| --- | --- |
+| `complete` | One subscribed window covered the bucket and no confirmed trade-id hole overlaps it |
+| `incomplete` | A candle exists and a confirmed hole overlaps it |
+| `partial` | The window did not cover the whole bucket |
+| `interrupted` | The socket dropped during the bucket and no candle was kept |
+| `missing` | No candle, full cover, and a confirmed hole |
+| `empty` | Full cover, no candle, no confirmed hole |
+
+Reconciliation precedence:
+
+1. Keep a complete live candle. Record a conflict if the REST candle differs. Do not overwrite.
+2. Keep a recovered candle when the remembered prints have no id hole. A REST difference is a conflict.
+3. Replace a partial, interrupted, incomplete, or missing bucket with the REST candle (`backfill`) when the request returns one. Do not store the partial live candle as complete history.
+4. Otherwise record the interval as unresolved. Do not invent a price or a volume.
+
+`save_quality` writes quality notes first, then grouped `insert_candles`. The caller owns the transaction. A `CandleConflictError` rolls the new notes back with the candles. Candle identity stays `(market_id, granularity_seconds, bucket_time)`. A second identical write is a no-op. Quality-note identity is an application lookup: trade ranges by product and id span, candle notes by product, granularity, and bucket. There is no unique index, because nullable columns do not make that key reliable. One writer at a time is the intended use.
+
+Revision `0002_quality` adds `recovered` to `ck_candles_provenance` and creates `quality_gaps`. Revision `0001_initial` is unchanged. Downgrade drops the new table and restores the previous provenance check.
+
+Known limits of this repair:
+
+- The public trades route returns recent prints only. A hole older than the page cap stays unresolved. A run also stops at 6 trade pages and 4 candle requests.
+- A REST candle cannot be split back into trades, and it does not resolve the trade-id range.
+- Recovering one id leaves the rest of the range open. The original span stays on each piece.
+- The deduplicator forgets identities beyond 4096. Recovered provenance for a print that was applied does not depend on that cache.
+- Gap tracking follows at most 32 active ranges, including after a split. A further range is marked unresolved immediately.
+- Each product has its own reconnect arm. REST runs off the event loop. Cancelling the wait does not cancel the HTTP call.
+- Heartbeats can open a trailing hole. They do not fill it, and the first heartbeat before any trade is only a baseline.
+- There is no scheduler. The next run is another manual command. One writer is assumed for quality notes.
 
 ## PostgreSQL persistence
 
@@ -116,10 +181,11 @@ Tables:
 | Table | Role |
 | --- | --- |
 | `markets` | `product_id`, base asset, quote asset |
-| `candles` | UTC `bucket_time`, granularity, OHLC, volume, provenance, `ingested_at` |
+| `candles` | UTC `bucket_time`, granularity, OHLC, volume, provenance (`backfill`, `live`, `recovered`; the check also allows `estimated` and `synthetic`), `ingested_at` |
 | `ingestion_jobs` | Requested range, status, received count, persisted count, missing count, error text |
+| `quality_gaps` | A trade-id range or a candle bucket note: kind, status, optional granularity and bucket, optional id span, detail, detected time |
 
-`candles` is unique on `(market_id, granularity_seconds, bucket_time)`. That unique index is also the historical range index. Prices and volume use unbounded `NUMERIC`. Timestamps are `timestamptz`. Check constraints reject non-positive prices, negative volume, inconsistent OHLC, and unknown provenance. Alembic revision `0001_initial` creates and drops these tables. The application does not call `create_all`.
+`candles` is unique on `(market_id, granularity_seconds, bucket_time)`. That unique index is also the historical range index. Prices and volume use unbounded `NUMERIC`. Timestamps are `timestamptz`. Check constraints reject non-positive prices, negative volume, inconsistent OHLC, and unknown provenance. Alembic revision `0001_initial` creates the first three tables. Revision `0002_quality` adds `quality_gaps` and allows provenance `recovered`. The application does not call `create_all`.
 
 ## Why this is a modular monolith
 
@@ -136,6 +202,7 @@ Import direction is a convention in Milestone 01 because the packages do not yet
 
 ```text
 ingestion -> aggregation -> database
+quality -> ingestion, aggregation, database
 database -> features -> models -> evaluation
 database -> api -> dashboard
 services orchestrate database, features, and models
