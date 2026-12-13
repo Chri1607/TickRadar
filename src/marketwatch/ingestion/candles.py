@@ -23,13 +23,17 @@ MAX_CANDLES_PER_REQUEST = 300
 PAGE_CANDLE_BUDGET = MAX_CANDLES_PER_REQUEST - 1
 
 
+CANDLE_PROVENANCE = frozenset({PROVENANCE_BACKFILL, "live"})
+
+
 @dataclass(frozen=True, slots=True)
 class Candle:
-    """One exchange candle labeled as REST backfill.
+    """One OHLCV bucket.
 
     ``timestamp`` is the bucket start in UTC. The bucket interval is
     ``[timestamp, timestamp + granularity)``. Prices and volume use
-    ``Decimal`` so the snapshot keeps the decimal text we validated.
+    ``Decimal``. ``provenance`` is ``backfill`` for a Coinbase REST candle
+    and ``live`` for a candle built from the WebSocket trade stream.
     """
 
     product_id: str
@@ -43,8 +47,11 @@ class Candle:
     provenance: str = PROVENANCE_BACKFILL
 
     def __post_init__(self) -> None:
-        if self.provenance != PROVENANCE_BACKFILL:
-            raise CandleValidationError("REST historical candles must use provenance 'backfill'.")
+        if self.provenance not in CANDLE_PROVENANCE:
+            raise CandleValidationError(
+                "Candle provenance must be 'backfill' for REST history "
+                "or 'live' for trade aggregation."
+            )
 
     def to_record(self) -> dict[str, str | int]:
         """Return the JSON object stored in a local snapshot."""

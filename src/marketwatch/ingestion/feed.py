@@ -29,6 +29,7 @@ import json
 import logging
 import math
 import random
+import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, aclosing
@@ -101,6 +102,9 @@ class FeedStats:
     trade_id_gaps: int = 0
     out_of_order: int = 0
     subscribed: bool = False
+    session_started_at: datetime | None = None
+    subscribed_at: datetime | None = None
+    observation_ended_at: datetime | None = None
     shutdown: str = "running"
 
 
@@ -217,6 +221,9 @@ class CoinbaseTradeFeed:
             ", ".join(self._products),
         )
         self.stats.subscribed = False
+        self.stats.subscribed_at = None
+        self.stats.session_started_at = None
+        self.stats.observation_ended_at = None
         if _deadline_reached(deadline):
             return
         timeout, bounded = _budget(deadline, self.connect_timeout)
@@ -237,6 +244,7 @@ class CoinbaseTradeFeed:
                 deadline_bounded=send_bounded,
                 deadline=deadline,
             )
+            self.stats.session_started_at = self._clock()
             while True:
                 if _deadline_reached(deadline):
                     return
@@ -258,8 +266,15 @@ class CoinbaseTradeFeed:
                 if trade is not None:
                     yield trade
         finally:
+            self.stats.observation_ended_at = self._clock()
             if websocket is not None:
-                await context.__aexit__(None, None, None)
+                pending = sys.exception()
+                try:
+                    await context.__aexit__(None, None, None)
+                except Exception as exc:
+                    if pending is None:
+                        raise
+                    logger.debug("Socket close failed: %s", exc)
 
     async def _bounded(
         self,
@@ -302,6 +317,7 @@ class CoinbaseTradeFeed:
             self.stats.ignored += 1
             if parsed.role == "subscription" and not self.stats.subscribed:
                 self.stats.subscribed = True
+                self.stats.subscribed_at = self._clock()
                 logger.info(
                     "Subscribed to matches and heartbeat for %s",
                     ", ".join(self._products),

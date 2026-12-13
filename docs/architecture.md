@@ -1,6 +1,6 @@
 # Architecture
 
-Status: target design for the platform. Milestones 02 and 03 implement historical Coinbase REST candles, JSON snapshots, and PostgreSQL. Milestone 04 adds the live trade WebSocket. Aggregation, models, the API, and the dashboard are still planned.
+Status: target design for the platform. Milestones 02 and 03 implement historical Coinbase REST candles, JSON snapshots, and PostgreSQL. Milestone 04 adds the live trade WebSocket. Milestone 05 aggregates those trades into 1-minute and 5-minute candles in memory. Models, the API, and the dashboard are still planned.
 
 ## Implemented now and later
 
@@ -8,8 +8,8 @@ The package layout comes from Milestone 01. Milestone 02 fills the historical RE
 
 | Component | Package | Implemented now | Later responsibility |
 | --- | --- | --- | --- |
-| Ingestion | `marketwatch.ingestion` | Historical REST candles and a live matches/heartbeat WebSocket | Trade-to-candle aggregation and REST gap repair |
-| Aggregation | `marketwatch.aggregation` | Package boundary only | Build candles from trades. Not used by the REST downloader. |
+| Ingestion | `marketwatch.ingestion` | Historical REST candles and a live matches/heartbeat WebSocket | REST gap repair |
+| Aggregation | `marketwatch.aggregation` | 60-second and 300-second candles from validated trades, in memory | Persistence of final live candles |
 | Database | `marketwatch.database` | Markets, historical candles, ingestion jobs, Alembic | Raw trades, features, scores, regimes |
 | Features | `marketwatch.features` | Package boundary only | Causal returns, volume, volatility, cross-asset |
 | Models | `marketwatch.models` | Package boundary only | Baseline rules, Isolation Forest, GMM |
@@ -21,7 +21,7 @@ The package layout comes from Milestone 01. Milestone 02 fills the historical RE
 | This document | `docs/architecture.md` | Written | Updated when a boundary becomes real |
 | Toolchain | `pyproject.toml`, `uv.lock` | pytest, Ruff, and `httpx` | Further libraries added when code imports them |
 
-Model code, the HTTP API, and the dashboard are not implemented. PostgreSQL stores historical candles only. Live trades stay in memory for the life of the collector process.
+Model code, the HTTP API, and the dashboard are not implemented. PostgreSQL stores historical candles only. Live trades and the candles built from them stay in memory for the life of the collector process.
 
 ## Implemented historical REST path
 
@@ -39,7 +39,7 @@ CLI or fetch_historical_candles
 
 `CoinbaseRestClient` is an `httpx.Client` with a 5-second connect timeout and a 15-second read timeout. `start` and `end` are sent together as Unix seconds. Pages cover at most 299 buckets because the exchange rejects a selection above 300 candles and may include one candle before `start`. The default request cap is 8 and the hard cap is 24. Transient failures retry at most 3 times. Invalid payloads do not retry.
 
-One-minute and five-minute series are selected with `granularity=60` and `granularity=300`. They are the exchange's own buckets. `marketwatch.aggregation` remains empty until trades are folded into candles locally.
+One-minute and five-minute series are selected with `granularity=60` and `granularity=300`. They are the exchange's own buckets. The REST downloader does not call `marketwatch.aggregation`.
 
 ## Implemented live trade path
 
@@ -67,6 +67,30 @@ The library's own automatic reconnect iterator is not used. Reconnect policy sta
 `sequence` on a match is not a contiguous trade counter. Coinbase increments it for order-book messages that this subscription does not receive. `trade_id_gaps` counts gap occurrences against a per-product high-water mark. The mark never decreases, and the counter is not the number of missing ids. The collector does not fetch the missing prints.
 
 A `subscriptions` frame confirms the session only when it names `matches` and `heartbeat` for every requested product. Confirmation is cleared at the start of each connection. A trade is still accepted if it arrives before that frame. Products this collector did not request are rejected.
+
+## Implemented streaming aggregation
+
+`marketwatch-aggregate` is a separate command from `marketwatch-live`. The engine in `aggregation/engine.py` does not import the socket client. `aggregation/stream.py` iterates the existing feed and passes each validated `Trade` to `TradeAggregator`.
+
+```text
+marketwatch-aggregate
+  -> CoinbaseTradeFeed (connect, subscribe, reconnect, cancel)
+  -> validated Trade
+  -> TradeAggregator, one open bucket per product and granularity
+       exchange_time selects the UTC half-open bucket
+       (exchange_time, trade_id) orders open and close
+       high, low, and volume update from every accepted trade
+  -> Candle with provenance live
+       coverage starts at subscribe and subscription confirmation
+       final: that session covered the bucket start, no gap, bucket ended
+       partial: late join, gap, last_match before the session, or early stop
+       late trade: rejected for every granularity, or for none
+       empty bucket: not emitted, including for an idle product
+  -> on_candle for every observation; the return value keeps no history
+  -> print the closed candle and the run summary
+```
+
+A trade is accepted for every requested granularity or for none, so a 5-minute candle matches the 1-minute candles built from accepted trades. Missing minutes stay missing. The open bucket keeps running totals, not the trade list. `note_time(now)` moves the watermark for every configured product and granularity, including series with no open bucket. The bucket that contains `now` stays eligible. `advance(now)` then emits buckets whose end has been reached. Shutdown samples the clock once, before the socket close, and calls `close(now)`. A slow close cannot move that cutoff. Between trades, a quiet bucket waits for the next trade or for shutdown. There is no second timer task. The local clock can finalize a bucket before a delayed exchange event arrives; that event is late and is not repaired. PostgreSQL is not called. A later milestone can persist observations whose status is `final` and leave `partial` ones out. `final` is an uninterrupted observation window, not a promise of lossless exchange data.
 
 ## PostgreSQL persistence
 
@@ -217,11 +241,12 @@ Validation rejects or flags bad input before aggregation:
 - Duplicate identities upsert. They do not insert a second row.
 - Gaps and out-of-order sequences produce a quality record.
 
-Aggregation rules that later tests will lock:
+Aggregation rules now implemented by `TradeAggregator` and locked by `tests/test_aggregation.py`:
 
-- The 1-minute open is the first accepted trade in the interval. The close is the last. The high and low are the extremes. Volume is the sum.
-- A 5-minute bar is derived from its five 1-minute bars when those bars exist.
-- An empty minute stays empty. It is not forward-filled.
+- The open is the first accepted trade in `(exchange_time, trade_id)` order. The close is the last. The high and low are the extremes. Volume is the sum.
+- The 60-second and 300-second series accept a trade together or reject it together. A 5-minute bar matches the 1-minute bars built from those accepted trades.
+- An empty minute stays empty. It is not forward-filled. An idle product does not receive a candle for an interval the clock has already passed.
+- A bucket is `final` only when one subscribed session covered it from the start through the end. Process start and socket-close time do not extend that window.
 
 ## PostgreSQL
 

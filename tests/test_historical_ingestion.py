@@ -106,9 +106,10 @@ def test_parse_rejects_fractional_and_unaligned_timestamps() -> None:
         parse_candle("BTC-USD", 60, raw)
 
 
-def test_parse_rejects_live_provenance_override() -> None:
+def test_parse_keeps_backfill_and_rejects_unknown_provenance() -> None:
     candle = parse_candle("BTC-USD", 60, candle_row(START))
-    with pytest.raises(CandleValidationError, match="backfill"):
+    assert candle.provenance == "backfill"
+    with pytest.raises(CandleValidationError, match="provenance"):
         Candle(
             product_id=candle.product_id,
             timestamp=candle.timestamp,
@@ -118,7 +119,7 @@ def test_parse_rejects_live_provenance_override() -> None:
             close=candle.close,
             volume=candle.volume,
             granularity=candle.granularity,
-            provenance="live",
+            provenance="repair",
         )
 
 

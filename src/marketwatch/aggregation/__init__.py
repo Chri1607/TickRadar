@@ -1,8 +1,24 @@
-"""Candle aggregation.
+"""Streaming OHLCV aggregation from validated trades.
 
-Planned responsibility: build canonical 1-minute and 5-minute OHLCV bars
-from validated trade events, and record missing intervals instead of
-filling them silently.
-
-Milestone 01 does not aggregate market data.
+The engine builds 60-second and 300-second candles in memory. It does not
+open a socket and it does not write PostgreSQL. ``marketwatch-aggregate``
+connects that engine to the live trade feed.
 """
+
+from marketwatch.aggregation.engine import (
+    AggregationError,
+    AggregationStats,
+    CandleObservation,
+    TradeAggregator,
+    bucket_start,
+)
+from marketwatch.aggregation.stream import aggregate_feed
+
+__all__ = [
+    "AggregationError",
+    "AggregationStats",
+    "CandleObservation",
+    "TradeAggregator",
+    "aggregate_feed",
+    "bucket_start",
+]

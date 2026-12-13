@@ -51,7 +51,7 @@ The codebase is a modular monolith. One package, `marketwatch`, owns the future 
 ```text
 src/marketwatch/
   ingestion/      Historical REST candles and the live WebSocket trade feed
-  aggregation/    Reserved. Exchange candles are not rebuilt here yet.
+  aggregation/    1-minute and 5-minute candles built from live trades
   database/       PostgreSQL models, repositories, Alembic migrations
   features/       causal feature transforms
   models/         baseline, Isolation Forest, GMM
@@ -74,11 +74,11 @@ flowchart LR
   api --> db
 ```
 
-That diagram is the target system. The running slice is a manual REST download, an optional PostgreSQL write, a local JSON snapshot, and a live WebSocket trade stream. The live stream is not stored and is not aggregated into candles. Feature jobs, FastAPI, and Streamlit are not running. Details are in [docs/architecture.md](docs/architecture.md).
+That diagram is the target system. The running slice is a manual REST download, an optional PostgreSQL write, a local JSON snapshot, a live WebSocket trade stream, and an in-memory aggregation of those trades into 1-minute and 5-minute candles. Live candles are not stored. Feature jobs, FastAPI, and Streamlit are not running. Details are in [docs/architecture.md](docs/architecture.md).
 
 ## Current implementation status
 
-Milestone 04 — live Coinbase trades — is the latest implemented slice.
+Milestone 05 — streaming OHLCV aggregation — is the latest implemented slice.
 
 Implemented:
 
@@ -88,10 +88,11 @@ Implemented:
 - Validation, pagination, deduplication, and local backfill snapshots for BTC-USD and ETH-USD at 60-second and 300-second granularity.
 - PostgreSQL storage for markets, historical candles, and ingestion jobs, including Alembic migrations.
 - A public WebSocket collector for individual BTC-USD and ETH-USD trades, with bounded reconnects.
+- An in-memory aggregator that folds those trades into 60-second and 300-second candles.
 
 Not implemented, and not claimed as working:
 
-- Trade-to-candle aggregation, raw-trade persistence, and gap repair from REST.
+- Persistence of live candles, raw-trade storage, and gap repair from REST.
 - Continuous ingestion jobs, features, scores, and regimes.
 - Feature engineering, statistical models, Isolation Forest, Gaussian mixtures, and MLflow.
 - FastAPI endpoints and the Streamlit dashboard.
@@ -249,6 +250,27 @@ Events can be missing for the whole time the socket is down. The collector does 
 
 Validated trades are not inserted into `candles` and are not written to a new table. Raw-trade storage belongs with the later pipeline milestones. PostgreSQL is unchanged by this command.
 
+## Streaming candles
+
+`marketwatch-aggregate` uses the same public WebSocket feed, then folds each validated trade into candles. A trade is one print. A candle is the OHLCV of the prints whose exchange timestamps fall in one UTC bucket. The bucket is half-open: the start is included and the end belongs to the next candle. The exchange timestamp chooses the bucket. `received_at` only says when this process saw the frame.
+
+The open is the price of the earliest trade in `(exchange_time, trade_id)` order. The close is the price of the latest. The high and low are the extremes. Volume is the sum of the sizes, kept as `Decimal`. BTC-USD and ETH-USD, and the 60-second and 300-second grids, each keep their own open bucket. The bucket does not store the trades. A minute with no trades is left empty. Empty minutes are not invented for a quiet product.
+
+A trade is applied to every requested granularity or to none of them. If the 60-second series has already closed that minute, the same trade is not folded into the still-open 5-minute candle. `Late trades` counts each rejected trade once. `Series rejections` counts how many series classified it as late. With that rule, a 5-minute candle matches the 1-minute candles built from the trades that were accepted, not every print the exchange sent. An emitted candle is not reopened.
+
+A candle is `final` only when one subscribed socket session covered that bucket from its start, the session did not drop while the bucket was open, and the bucket end was reached on the observation clock. `final` means an uninterrupted local observation window. It does not mean the exchange delivered every print. Coverage starts when the subscribe frame is sent and the subscription is confirmed, not when the process starts. A bucket is `partial` when the socket or the subscription came up after the bucket began, a reconnect interrupted it, a `last_match` predates the current session, or the run stopped before the end. A reconnect also keeps a newly opened bucket partial when that session started after the bucket began. Partial candles are not written to PostgreSQL.
+
+The local clock can close a minute before a delayed exchange event for that minute arrives. The event is then late for every granularity, and nothing is fetched to repair it. The same clock moves the watermark for idle products, so an old first trade cannot open a candle for an interval that has already ended. The current interval stays eligible. Quiet buckets are emitted when the next trade arrives, or when the run stops. The stop time is taken before the socket close, so a slow close handshake cannot turn an open bucket into a final candle. Closing the socket after `--duration` can still take up to 5 seconds. That wait is not part of the observation window.
+
+The command does not keep every emitted candle. `on_candle` receives each one, and the returned history is empty unless a caller asks to retain a fixed number of the most recent observations. The CLI only prints them.
+
+```powershell
+uv run marketwatch-aggregate --product BTC-USD --product ETH-USD --granularity 60 --granularity 300 --duration 150
+uv run marketwatch-aggregate --product BTC-USD --granularity 60 --max-events 5
+```
+
+The summary prints the trade count, final and partial candles, any bucket still active, late trades, series rejections, provenance `live`, and the shutdown status. Shutdown is `completed` only when the bounded run finishes. Cancellation is `interrupted`. A connection failure, a protocol failure, and an unexpected consumer error keep their own status and are not reported as completed. Candle lines are printed when a bucket closes. Individual trades are not logged.
+
 ```powershell
 uv run marketwatch-live --product BTC-USD --product ETH-USD --duration 20
 uv run marketwatch-live --product BTC-USD --max-events 5
@@ -269,8 +291,9 @@ uv run pytest
 ## Scope limitations
 
 - The product watches public BTC-USD and ETH-USD data. It is not a general market terminal.
-- Live trades exist only while `marketwatch-live` is connected. A disconnect can drop prints, and those prints are not backfilled in this milestone.
-- REST history is labeled `backfill`.
+- Live trades exist only while the collector is connected. A disconnect can drop prints, and those prints are not backfilled in this milestone.
+- A live candle is `final` only for a bucket one subscribed session watched from its start through its end. That is an observation window, not a lossless exchange capture. A partial candle is not stored. A late trade is dropped from every requested granularity, and the local clock can close a bucket before a delayed print arrives.
+- REST history is labeled `backfill`. Live aggregates are labeled `live`.
 - Anomaly scores will not be evidence of fraud or of a future crash.
 - There is no trading execution, brokerage login, agent, or retrieval workflow in this project.
 - Nothing in this repository deploys to AWS or spends cloud budget.
