@@ -1,6 +1,6 @@
 # Architecture
 
-Status: target design for the platform. Milestones 02 and 03 implement historical Coinbase REST candles, JSON snapshots, and PostgreSQL. Milestone 04 adds the live trade WebSocket. Milestone 05 aggregates those trades into 1-minute and 5-minute candles in memory. Milestone 06 deduplicates trades, records gaps, and repairs a bounded hole from REST. Milestone 07 keeps closed history current with incremental sync, checkpoints, a single-process scheduler, and a status command. Models, the API, and the dashboard are still planned.
+Status: target design for the platform. Milestones 02 and 03 implement historical Coinbase REST candles, JSON snapshots, and PostgreSQL. Milestone 04 adds the live trade WebSocket. Milestone 05 aggregates those trades into 1-minute and 5-minute candles in memory. Milestone 06 deduplicates trades, records gaps, and repairs a bounded hole from REST. Milestone 07 keeps closed history current with incremental sync, checkpoints, a single-process scheduler, and a status command. Milestone 08 builds causal features from stored candles and exports them as a versioned dataset. Models, the API, and the dashboard are still planned.
 
 ## Implemented now and later
 
@@ -12,7 +12,7 @@ The package layout comes from Milestone 01. Milestone 02 fills the historical RE
 | Aggregation | `marketwatch.aggregation` | 60-second and 300-second candles from validated trades, in memory | Feature inputs |
 | Quality | `marketwatch.quality` | Dedup, gap notes, one bounded REST repair, reconciliation, optional persist | Further recovery policies |
 | Database | `marketwatch.database` | Markets, candles, ingestion jobs, quality notes, checkpoints, Alembic | Features, scores, regimes |
-| Features | `marketwatch.features` | Package boundary only | Causal returns, volume, volatility, cross-asset |
+| Features | `marketwatch.features` | Causal price, volatility, volume, and BTC/ETH features from stored candles; eligibility; CSV and metadata export | Persisted feature rows, if a later milestone needs them |
 | Models | `marketwatch.models` | Package boundary only | Baseline rules, Isolation Forest, GMM |
 | Evaluation | `marketwatch.evaluation` | Package boundary only | Temporal splits, scorecards, MLflow records |
 | API | `marketwatch.api` | Package boundary only | FastAPI read models and health |
@@ -20,7 +20,7 @@ The package layout comes from Milestone 01. Milestone 02 fills the historical RE
 | Jobs | `marketwatch.services` | Incremental sync, scheduler, persistent status | Replay and scoring processes |
 | Product contract | `docs/product-spec.md` | Written | Remains the scope reference |
 | This document | `docs/architecture.md` | Written | Updated when a boundary becomes real |
-| Toolchain | `pyproject.toml`, `uv.lock` | pytest, Ruff, and `httpx` | Further libraries added when code imports them |
+| Toolchain | `pyproject.toml`, `uv.lock` | pytest, Ruff, `httpx`, pandas, NumPy | Further libraries added when code imports them |
 
 Model code, the HTTP API, and the dashboard are not implemented. PostgreSQL stores historical candles, reconciled quality candles, and quality notes. `marketwatch-live` and `marketwatch-aggregate` still keep their candles in memory. `marketwatch-quality --persist` is the command that writes a reconciled candle. There is no raw-trade table.
 
@@ -216,9 +216,11 @@ flowchart TB
   schedule --> sync
   sync --> db
   db --> status["marketwatch-status"]
+  db --> features["marketwatch-features M08"]
+  features --> artifact["CSV + metadata"]
 ```
 
-The diagram is the running pipeline through Milestone 07. Feature jobs, FastAPI, and Streamlit are not in it.
+The diagram is the running pipeline through Milestone 08. Model jobs, FastAPI, and Streamlit are not in it.
 
 For each product and granularity the job does this:
 
@@ -321,7 +323,7 @@ flowchart TB
   api --> db
 ```
 
-The diagram above is the target system, including features, models, FastAPI, and Streamlit. Those pieces are not running. The implemented path is the Milestone 07 diagram earlier in this document.
+The diagram above is the target system, including features, models, FastAPI, and Streamlit. Causal features run as an offline command since Milestone 08; models, FastAPI, and Streamlit are not running. The implemented path is the Milestone 08 diagram earlier in this document.
 
 ## Ingestion pipeline
 
@@ -399,16 +401,54 @@ Retention follows the blueprint. Durable data is the 1-minute and 5-minute aggre
 
 ## Feature engineering
 
-Features are computed in `marketwatch.features` from stored candles, not inside the chart code. Candidate families from the blueprint:
+Implemented in Milestone 08. Features are computed in `marketwatch.features` from stored candles, not inside chart code and not in the collector. The README lists every feature with its formula, units, and lookback. This section records the design.
 
-| Family | Candidates |
-| --- | --- |
-| Price | 1-minute and 5-minute log return, absolute return, moving median, high-low range |
-| Volume | 1-minute volume, volume relative to a trailing median, buy/sell proxy only if the feed supports it |
-| Volatility | Rolling standard deviation, robust z-score, tail-event counts, jump proxy |
-| Cross-asset | BTC-USD and ETH-USD correlation with an explicit alignment rule |
+```mermaid
+flowchart LR
+  db[("PostgreSQL<br/>candles, quality_gaps,<br/>sync_checkpoints")] --> loader["loader.py<br/>read-only SELECT"]
+  loader --> prepare["prepare.py<br/>regular UTC grid,<br/>validation, note flags"]
+  prepare --> compute["compute.py<br/>trailing windows"]
+  compute --> validate["validate.py<br/>eligibility"]
+  validate --> dataset["dataset.py<br/>CSV + metadata.json"]
+  cli["marketwatch-features"] --> loader
+  cli --> dataset
+```
 
-A feature row records its `feature_set_version`. A rolling window may use only rows whose available time is before the score time. That rule is what makes historical replay meaningful. Standardization statistics used by a model are fit on the training period and stored with the run, not refit on the chart the user happens to open.
+Responsibilities:
+
+| Module | Role | Touches PostgreSQL |
+| --- | --- | --- |
+| `config.py` | Windows, feature set version, the feature dictionary, the request and its time rules | No |
+| `loader.py` | Selects candles, candle notes, checkpoints, and trade-id gap counts for the request | Read-only |
+| `prepare.py` | Builds one grid per product; drops misaligned, out-of-range, and not-yet-closed rows; collapses identical duplicates; marks invalid, disputed, and missing slots | No |
+| `compute.py` | Pure pandas/NumPy feature math | No |
+| `validate.py` | One eligibility reason per row | No |
+| `dataset.py` | Orchestration, deterministic CSV, metadata | No |
+| `cli.py` | `marketwatch-features` | Through the loader |
+
+Only the loader imports the database package, so the feature math is tested on small in-memory frames. The loader selects `candles` rows directly rather than through `query_candles`, because the `Candle` type rejects the `estimated` and `synthetic` provenance values the database check still allows. Those rows must reach the pipeline so they can be flagged.
+
+Time rules:
+
+- A row is keyed by `bucket_start`. `available_at = bucket_start + granularity` is its theoretical candle close, not an observed receipt or recovery time.
+- The loader reads from `start - (required_history - 1)` buckets so windows can warm up before the first output row. Those preload rows are not exported.
+- M08 reconstructs history from the currently stored candles and quality-note states. A note may have been recorded after the observation or after `as_of`.
+- `as_of` clips the request by theoretical candle closing time. It does not reconstruct the exact database state that existed then.
+- Windows are trailing and need every slot usable. Prior references use `shift(1)`. No value is filled.
+- BTC-USD and ETH-USD share one grid and are paired by exact bucket. There is no as-of join.
+- No statistic is fitted across the dataset. Standardization for a model remains the training fold's job, as the evaluation rules require.
+- Exact historical availability reconstruction is deferred to the historical replay milestone. M08 does not claim point-in-time availability or operational leakage prevention.
+
+Quality integration with Milestones 06 and 07:
+
+- Open candle notes (`unresolved`, `confirmed`, `suspected`, `partial`) and OHLCV or unclassified conflicts make a stored candle unusable. Provenance-only conflicts do not.
+- `empty` and `unresolved` notes on a bucket without a candle are shown in `quality_note`. The bucket stays missing; no zero-volume candle is created.
+- Trade-id notes have no bucket. Their open count per product is in the metadata.
+- Sync checkpoints are copied into the metadata so a reader can see whether the requested range had been processed.
+
+Eligibility separates `warmup` (the lookback starts before the first loaded candle) from `incomplete_window` (a gap or disputed candle inside loaded history), and both from `invalid_value` (a zero denominator in a complete window) and `missing_counterpart` (the other market's window is incomplete). Only `eligible` rows are model inputs.
+
+The artifact is a CSV with JSON metadata under `data/features/`. Its identity hashes the source fingerprint, feature configuration, request, and CSV content hash; generation timestamps are excluded. Rebuilding identical inputs targets the same pair of files, while changed inputs receive distinct names. The proposed `features_5m` table below is still not created: no consumer reads features from PostgreSQL yet, and a file with a content hash and a source fingerprint is enough to reproduce a model run. A buy/sell proxy is not implemented because candles carry no aggressor side.
 
 ## Models and evaluation
 
@@ -472,4 +512,4 @@ The cloud shape in the blueprint is a small lab, not a production trading platfo
 
 ## What is deliberately absent
 
-M07 runs the scheduler in the foreground. Distributed scheduling, feature jobs, model training, the API, and the dashboard remain future work.
+M07 runs the scheduler in the foreground. M08 exports features as files and does not schedule them. Distributed scheduling, persisted feature rows, model training, the API, and the dashboard remain future work.

@@ -37,7 +37,7 @@ SOL-USD is a possible later addition after the feed is shown to be stable. Volat
 | Packaging | `uv`, `pyproject.toml`, `uv.lock` | Runtime libraries added when code imports them |
 | Quality | pytest, Ruff | Broader unit, integration, and failure tests |
 | Market data | `httpx` for historical REST candles | `websockets` and Pydantic are still later |
-| Series and models | Not installed | pandas, NumPy, SciPy, scikit-learn, MLflow |
+| Series and models | pandas and NumPy for feature engineering | SciPy, scikit-learn, MLflow |
 | API and database | SQLAlchemy, psycopg, Alembic, PostgreSQL 17 | FastAPI and Uvicorn are still later |
 | Dashboard | Not installed | Streamlit, Plotly |
 | Delivery | Not installed | Docker Compose, GitHub Actions, EC2 and EBS |
@@ -46,7 +46,7 @@ Python 3.12 is pinned in `.python-version`. The default `python` on a workstatio
 
 ## Architecture summary
 
-The codebase is a modular monolith. The `marketwatch` package contains the working ingestion, aggregation, quality, persistence, and sync code. Features, models, evaluation, API, and dashboard packages reserve space for later milestones.
+The codebase is a modular monolith. The `marketwatch` package contains the working ingestion, aggregation, quality, persistence, sync, and feature code. Models, evaluation, API, and dashboard packages reserve space for later milestones.
 
 ```text
 src/marketwatch/
@@ -75,7 +75,7 @@ flowchart LR
   api --> db
 ```
 
-That diagram is the target system. The running pipeline is below. Feature jobs, FastAPI, and Streamlit are not running. Details are in [docs/architecture.md](docs/architecture.md).
+That diagram is the target system. The running pipeline is below. Model jobs, FastAPI, and Streamlit are not running. Details are in [docs/architecture.md](docs/architecture.md).
 
 ```mermaid
 flowchart TB
@@ -87,11 +87,12 @@ flowchart TB
   quality --> db
   schedule["Scheduler"] --> sync
   status["Status command"] --> db
+  db --> features["Feature dataset (CSV + metadata)"]
 ```
 
 ## Current implementation status
 
-Milestone 07 — incremental jobs and monitoring — is the latest implemented slice.
+Milestone 08 — feature engineering — is the latest implemented slice.
 
 Implemented:
 
@@ -104,12 +105,13 @@ Implemented:
 - An in-memory aggregator that folds those trades into 60-second and 300-second candles.
 - A bounded quality pass: trade identity, gap notes, one REST repair, reconciliation, and an optional database write.
 - Incremental sync of closed 60-second and 300-second candles, a per-series checkpoint, a single-process scheduler, and a status report.
+- Causal feature engineering from stored candles: price, volatility, volume, and BTC/ETH cross-asset features, an explicit eligibility policy, and a reproducible CSV dataset with JSON metadata.
 
 Not implemented, and not claimed as working:
 
 - A durable raw-trade table. Recent prints stay in a bounded in-memory sample.
-- Feature jobs, scores, and regimes. The sync scheduler is not a feature pipeline.
-- Feature engineering, statistical models, Isolation Forest, Gaussian mixtures, and MLflow.
+- Persisted feature rows, scores, and regimes. Features are exported as a file; the proposed `features_5m` table is not created.
+- Statistical models, Isolation Forest, Gaussian mixtures, and MLflow.
 - FastAPI endpoints and the Streamlit dashboard.
 - Docker, GitHub Actions, and AWS deployment.
 
@@ -141,7 +143,7 @@ uv sync
 uv run python -c "import marketwatch; print(marketwatch.__version__)"
 ```
 
-`uv sync` creates `.venv`, installs the locked dependencies, including `httpx` and `websockets`, and installs this project in editable mode. The import prints `0.0.1`.
+`uv sync` creates `.venv`, installs the locked dependencies, including `httpx`, `websockets`, pandas, and NumPy, and installs this project in editable mode. The import prints `0.0.1`.
 
 `httpx` was added with `uv add httpx`. That command updates both `pyproject.toml` and `uv.lock`. A fresh clone only needs `uv sync`.
 
@@ -376,6 +378,113 @@ uv run marketwatch-status --product ETH-USD --granularity 300
 
 `--product` is required. Repeat it for both markets. Repeat `--granularity` for 60 and 300; the default is 60. `--schedule` repeats until Ctrl+C or `--max-cycles`. Without `--schedule` the command runs once. A series failure exits 1. A missing database URL, a bad `--since`, or a busy lock exits 2. Ctrl+C exits 130.
 
+## Feature engineering
+
+A candle says what happened in one bucket. A model needs to know whether that bucket was unusual, which means comparing it with what came before: how large the move was relative to recent volatility, whether volume was high for the time of day, whether BTC-USD and ETH-USD moved together. Raw prices also make poor model inputs because they trend and differ by orders of magnitude between assets. Feature engineering in MarketWatch is the step that turns stored candles into those comparisons, one row per market and bucket, using only information that existed when the bucket closed.
+
+`marketwatch-features` reads PostgreSQL and writes a CSV dataset plus a JSON metadata file. It does not call Coinbase, does not write to the database, and does not fit a model.
+
+```text
+PostgreSQL candles + quality_gaps          features/loader.py   (read-only)
+  -> one regular UTC grid per product      features/prepare.py  (no fill, no invented candle)
+  -> trailing-window features              features/compute.py  (pure pandas/NumPy)
+  -> eligibility per row                   features/validate.py
+  -> CSV + metadata.json                   features/dataset.py, features/cli.py
+```
+
+The analytical granularity is 300 seconds. 60 seconds is accepted for compatibility; windows are counted in buckets, so their durations shrink with it. The short window is 12 buckets (one hour at 300 seconds) and the long window is 72 buckets (six hours). Those values belong to feature set version `1` and are not command-line options.
+
+### Features
+
+`C`, `H`, `L`, `V` are a bucket's close, high, low, and volume. `r_t = ln(C_t / C_{t-1})`. "Prior" windows end at `t-1` and do not contain the current bucket. Every other window ends at `t` and contains it.
+
+| Feature | Definition | Units | Lookback (buckets) |
+| --- | --- | --- | --- |
+| `log_return` | `ln(C_t / C_{t-1})` | log return per bucket | 2 |
+| `pct_return` | `C_t / C_{t-1} - 1` | fraction per bucket | 2 |
+| `abs_log_return` | `\|r_t\|` | log return per bucket | 2 |
+| `hl_range` | `H_t - L_t` | USD | 1 |
+| `log_hl_range` | `ln(H_t / L_t)` | log ratio | 1 |
+| `close_to_median_12` | `ln(C_t / median(C_{t-11..t}))` | log ratio | 12 |
+| `return_std_12` | sample std (ddof 1) of `r_{t-11..t}` | log return per bucket | 13 |
+| `realized_vol_12` | `sqrt(sum r_i^2, i = t-11..t)` | log return per hour, not annualized | 13 |
+| `return_robust_z_72` | `(r_t - median(R)) / (1.4826 * MAD(R))`, `R = r_{t-72..t-1}` | robust std devs | 74 |
+| `volume` | `V_t` | base asset (BTC or ETH) | 1 |
+| `volume_mean_12` | `mean(V_{t-11..t})` | base asset | 12 |
+| `volume_median_prior_72` | `median(V_{t-72..t-1})` | base asset | 73 |
+| `relative_volume_72` | `V_t / volume_median_prior_72` | ratio, 1 = typical | 73 |
+| `log_volume_z_72` | `(ln(1+V_t) - mean(P)) / std(P)`, `P = ln(1+V_{t-72..t-1})` | std devs | 73 |
+| `btc_eth_return_corr_72` | Pearson correlation of BTC and ETH `r` over `t-71..t` | -1 to 1 | 73 |
+
+The lookback is the span from the oldest bucket read through the current row. The longest is 74 buckets, so a row needs 73 earlier buckets of history.
+
+Small worked example: closes 100, 110, 99 give `pct_return` 0.10 then -0.10, and `log_return` `ln(1.1) = 0.0953` then `ln(0.9) = -0.1054`. The log returns add up to `ln(99/100)`; the percentage returns do not. With prior volumes 1, 2, 3, 4 and a current volume of 10, `volume_median_prior` is 2.5 and `relative_volume` is 4.0.
+
+Conventions worth stating:
+
+- `realized_vol_12` is not demeaned and not annualized. `return_std_12` is demeaned. Over one hour of five-minute returns the two are close; they diverge when the window trends.
+- `return_robust_z_72` and `log_volume_z_72` compare the current bucket with a reference that excludes it. A single extreme bucket therefore cannot inflate the spread it is measured against. `volume_mean_12` and `return_std_12` include the current bucket and describe the recent state.
+- `1.4826 * MAD` estimates a standard deviation for normally distributed data. A zero MAD gives an undefined score, not an infinite one.
+- The log in `log_volume_z_72` tames volume's heavy right tail. `ln(1+V)` keeps a zero-volume bucket defined.
+- `btc_eth_return_corr_72` is the same value on the BTC-USD and ETH-USD rows for a bucket. It exists only when both markets are requested.
+- No buy/sell volume, order-book imbalance, or spread features exist. The stored candles do not carry that information.
+
+### Timestamps and causality
+
+`bucket_start` is the start of the half-open bucket `[bucket_start, bucket_start + granularity)`. `available_at = bucket_start + granularity` is the candle's theoretical close time; it is not an observed receipt or recovery timestamp. A row reads only candles whose bucket starts are at or before its own.
+
+M08 produces retrospective, reconstructed historical features from the data currently stored in PostgreSQL. Current quality-note states can have been recorded after the historical observation or after `--as-of`. `--as-of` restricts candle closing times; it does not restore the exact database state that existed then. Exact historical availability reconstruction is deferred to the historical replay milestone.
+
+How future candle buckets and centered windows are kept out:
+
+- Every rolling window is trailing (`rolling(..., center=False)`). Prior references use `shift(1)`.
+- `--as-of` clips the output to buckets whose theoretical close is at or before that UTC time. The default is the current time. It is a candle-close filter, not a point-in-time database query.
+- Nothing is backward-filled or forward-filled. A missing bucket stays NaN, so the return after it is undefined instead of spanning two buckets.
+- Cross-asset alignment uses the exact UTC bucket. Both candles have the same theoretical close, so neither side is taken from a later bucket.
+- No normalization statistic is fitted on the dataset. Every z-score uses a trailing window. Scalers for a model belong to the training fold of a later milestone.
+- `tests/test_features.py` changes, removes, and flags future candle rows after a cutoff and compares earlier output rows. It also checks a close-time-filtered build. This guards the rolling calculations against centered windows and backward fills, not against later database or quality-note updates.
+
+### Data quality and eligibility
+
+The grid has one row per bucket in the requested range. A bucket without a usable candle is still a row, with empty prices, so the gap is visible. No candle is invented for it.
+
+Each row gets one `eligibility` value. When several apply, the first in this list wins:
+
+| Eligibility | Meaning |
+| --- | --- |
+| `missing_candle` | No stored candle. `quality_note` shows `empty` or `unresolved` when a note exists |
+| `invalid_candle` | A row exists but has non-finite or non-positive prices, negative volume, inconsistent OHLC, or disagreeing duplicates |
+| `quality_flagged` | Valid candle with an OHLCV or unclassified conflict note, an open quality note, or `estimated`/`synthetic` provenance |
+| `warmup` | The lookback reaches before the first loaded candle. More history fixes it |
+| `incomplete_window` | The lookback is inside loaded history but contains a missing, invalid, or flagged bucket |
+| `invalid_value` | The window is complete but a feature is undefined: zero MAD, zero prior median volume, constant window |
+| `missing_counterpart` | Own features are complete but the other market lacks a complete aligned window |
+| `eligible` | Candle usable and every feature finite |
+
+Only `eligible` rows may feed a model. Warm-up and data quality are separate on purpose: `warmup` means the history request started too late, `incomplete_window` means a real gap or a disputed candle is inside the window. A rolling window requires every bucket in it to be usable, so one missing bucket makes the next 73 rows `incomplete_window`. That is deliberate: a volatility estimate over a bridged gap would understate the move across the gap.
+
+Unusable candles are not feature inputs. A provenance-only conflict has identical OHLCV and stays usable. Trade-id notes have no bucket and are reported in the metadata, not mapped to rows. Prices become float64 at the loader boundary. Identical duplicate rows collapse to one. Divisions with a zero or non-finite denominator give NaN, and any remaining infinity is replaced with NaN and counted.
+
+### The dataset artifact
+
+`data/features/` (gitignored) receives:
+
+- `features_v1_300s_BTC-USD_ETH-USD_<start>_<end>_<artifact-id>.csv`: one row per product and bucket, sorted by product then time. Context columns (`product_id`, `bucket_start`, `available_at`, `granularity_seconds`, `provenance`, `quality_note`, `open`, `high`, `low`, `close`), the 15 feature columns, then `eligibility` and `eligible`. Empty cells are undefined values.
+- `<same name>.metadata.json`: feature set version, request and as-of time, loaded interval, sync checkpoints, open trade-id gap counts, the configuration, the feature dictionary with formulas, units, and lookbacks, the column schema, the eligibility policy, per-product quality counts, a fingerprint of the source rows, and `content_sha256` of the CSV.
+
+`artifact_id` hashes the source fingerprint, feature configuration, request, and CSV content hash. Generation timestamps are excluded, so identical inputs remain idempotent while changed source data or configuration cannot silently replace an earlier artifact. `generated_at` remains metadata only.
+
+### Reproduce a real dataset
+
+```powershell
+docker compose up -d --wait
+uv run alembic upgrade head
+uv run marketwatch-sync --product BTC-USD --product ETH-USD --granularity 300 --since 2026-12-07T16:00:00Z
+uv run marketwatch-features --start 2026-12-07T16:00:00Z --end 2026-12-14T16:05:00Z --as-of 2026-12-14T16:05:00Z
+```
+
+The sync downloads seven days of 300-second candles in 7 requests per product, inside the default 8-request budget. On a database that already has a checkpoint, `--since` is ignored and the sync only catches up. Use `--json` on `marketwatch-features` for a machine-readable summary.
+
 ## Linting and tests
 
 ```powershell
@@ -394,5 +503,6 @@ uv run pytest
 - REST history is labeled `backfill`. Live aggregates are labeled `live`. A candle rebuilt from recovered prints is labeled `recovered`. The in-memory deduplicator keeps 4096 trades. There is no raw-trade table.
 - Incremental sync runs in one process. The advisory lock stops a second process from starting, and it is released when that process exits. A crashed run can leave a `running` job that the next process does not mark failed. The scheduler is not distributed, and it does not start on import.
 - Anomaly scores will not be evidence of fraud or of a future crash.
+- Feature datasets are built offline from stored candles and exported as files. They are not computed live, not stored in PostgreSQL, and are not anomaly scores.
 - There is no trading execution, brokerage login, agent, or retrieval workflow in this project.
 - Nothing in this repository deploys to AWS or spends cloud budget.
